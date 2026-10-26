@@ -4,6 +4,7 @@
   "scripts": {
     "build": "nest build",
     "test:quran-recitation": "ts-node src/scripts/test-quran-recitation.ts",
+    "test:question-stats": "ts-node src/scripts/test-question-stats.ts",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main",

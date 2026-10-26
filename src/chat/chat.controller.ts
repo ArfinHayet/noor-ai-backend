@@ -7,7 +7,7 @@ import { TurnstilePass, TurnstileService } from '../common/services/turnstile.se
 import { ChatService, ChatResponse } from './chat.service';
 import { ChatDto, ChatSummarizeDto, ChatTtsDto, TurnstilePassDto } from './dto/chat.dto';
 import { GeoService } from '../common/services/geo.service';
-import { MessageLogListResult, MessageLogService } from './services/message-log.service';
+import { MessageLogListResult, MessageLogService, QuestionStatsResult } from './services/message-log.service';
 import { GeminiService } from '../gemini/gemini.service';
 
 interface PrayerTimesResponse {
@@ -267,6 +267,18 @@ export class ChatController {
       userId: userId?.trim() || undefined,
       ipAddress: ipAddress?.trim() || undefined,
     });
+  }
+
+  @Get('admin/question-stats')
+  @UseGuards(SupabaseAdminGuard)
+  async getQuestionStats(
+    @Query('days') days = '7',
+  ): Promise<QuestionStatsResult> {
+    if (!['7', '15', '30', '90'].includes(days)) {
+      throw new BadRequestException('days must be one of 7, 15, 30, or 90.');
+    }
+
+    return this.messageLogService.getQuestionStats(Number(days));
   }
 
   @Get('prayer-times')

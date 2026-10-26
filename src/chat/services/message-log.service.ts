@@ -18,6 +18,18 @@ export interface MessageLogListResult {
   totalPages: number;
 }
 
+export interface DailyQuestionCount {
+  date: string;
+  count: number;
+}
+
+export interface QuestionStatsResult {
+  days: number;
+  timeZone: string;
+  totalQuestions: number;
+  series: DailyQuestionCount[];
+}
+
 @Injectable()
 export class MessageLogService {
   constructor(
@@ -83,6 +95,58 @@ export class MessageLogService {
       page,
       limit,
       totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
+  async getQuestionStats(days: number): Promise<QuestionStatsResult> {
+    const timeZone = 'Asia/Dhaka';
+    const rows: Array<{ date: string; count: string }> = await this.repo.query(
+      `
+      WITH bounds AS (
+        SELECT
+          (CURRENT_TIMESTAMP AT TIME ZONE $2)::date
+            - ($1::integer - 1) AS start_date,
+          (CURRENT_TIMESTAMP AT TIME ZONE $2)::date AS end_date
+      ),
+      dates AS (
+        SELECT bounds.start_date + offsets.day_offset AS date
+        FROM bounds
+        CROSS JOIN generate_series(
+          0, $1::integer - 1
+        ) AS offsets(day_offset)
+      ),
+      counts AS (
+        SELECT
+          (logs."createdAt" AT TIME ZONE $2)::date AS date,
+          COUNT(*) AS count
+        FROM message_logs logs
+        CROSS JOIN bounds
+        WHERE logs."createdAt" >=
+          (bounds.start_date::timestamp AT TIME ZONE $2)
+          AND logs."createdAt" <
+          ((bounds.end_date + 1)::timestamp AT TIME ZONE $2)
+          AND logs.source <> 'summary'
+        GROUP BY 1
+      )
+      SELECT
+        to_char(dates.date, 'YYYY-MM-DD') AS date,
+        COALESCE(counts.count, 0)::text AS count
+      FROM dates
+      LEFT JOIN counts ON counts.date = dates.date
+      ORDER BY dates.date
+      `,
+      [days, timeZone],
+    );
+    const series = rows.map((row) => ({
+      date: row.date,
+      count: Number(row.count),
+    }));
+
+    return {
+      days,
+      timeZone,
+      totalQuestions: series.reduce((sum, day) => sum + day.count, 0),
+      series,
     };
   }
 
