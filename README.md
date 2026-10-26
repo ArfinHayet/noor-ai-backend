@@ -171,3 +171,16 @@ ChatService
 | `THROTTLE_TTL` | `60000` | Rate limit window in milliseconds |
 | `THROTTLE_LIMIT` | `20` | Max requests per window per IP |
 | `PORT` | `3000` | Server port |
+
+## Quran passage requests
+
+Exact passage requests use a canonical catalog of 114 surahs and curated aliases. Unknown names and unsupported spellings receive clarification; they are never replaced through semantic similarity search.
+
+- `Display Al-Fatihah 1–7` returns the exact Arabic verses and stored translation.
+- `Recite Al-Fatihah 1–7` returns recitation audio.
+- `Show and play Al-Fatihah 1–7` returns both.
+- `Display the first 7 Ayats of Allah` asks for a valid surah, without audio.
+
+Passage requests bypass the semantic answer cache. Audio requires a validated passage and explicit playback authorization from the current turn. No database migration or frontend change is needed.
+
+Run offline regression checks with `npm run test:quran-routing` and compile with `npm run build`. Run `npm run test:quran-recitation` for live Gemini and database smoke checks through both chat paths. The live runner uses the local `GEMINI_API_KEY`, disables cache writes and key-status updates, and reads existing Quran data. To select cases, set `QURAN_SMOKE_FILTER` to a regular expression matching case names.

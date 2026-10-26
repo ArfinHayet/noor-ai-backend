@@ -7,6 +7,8 @@ import { QuranVerseEntity } from './entities/quran-verse.entity';
 import { QuranSurahEntity } from './entities/quran-surah.entity';
 import { HadithEntity } from './entities/hadith.entity';
 import { QuranTafsirEntity } from './entities/tafsir.entity';
+import { quranPassageResolver } from '../mcp/quran-request';
+import { QURAN_SURAHS } from '../mcp/quran-catalog';
 
 export interface QuranVerseRaw {
   id: string;
@@ -24,6 +26,14 @@ export interface QuranVerseRaw {
   text_ru: string | null;
   text_tr: string | null;
   text_zh: string | null;
+}
+
+export interface QuranPassageRow {
+  chapter_number: number;
+  chapter_name: string;
+  verse_number: number;
+  text_ar: string;
+  translation: string | null;
 }
 
 export interface QuranVerseSearchResult {
@@ -207,15 +217,6 @@ export class RagService implements OnModuleInit {
     this.logger.log('Quran surahs table ensured');
   }
 
-  private normalizeQuranSurahName(value: string): string {
-    return value
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9\u0980-\u09ff]+/g, '')
-      .trim();
-  }
-
   async searchSimilar(queryEmbedding: number[]): Promise<CachedResult | null> {
     const embeddingStr = `[${queryEmbedding.join(',')}]`;
 
@@ -300,6 +301,26 @@ export class RagService implements OnModuleInit {
         translation: r.translation,
         similarity: parseFloat(r.similarity),
       }));
+  }
+
+  async getQuranPassage(
+    surahNumber: number, startAyah: number, endAyah: number, language: string,
+  ): Promise<QuranPassageRow[]> {
+    const lang = SUPPORTED_LANG_COLUMNS.has(language) ? language : 'en';
+    const column = lang === 'ar' ? 'text_ar' : `text_${lang}`;
+    const rows = await this.dataSource.query<Array<{
+      chapter_number: string | number; chapter_name: string;
+      verse_number: string | number; text_ar: string; translation: string | null;
+    }>>(
+      `SELECT chapter_number, chapter_name, verse_number, text_ar, ${column} AS translation
+       FROM quran_verses
+       WHERE chapter_number = $1 AND verse_number BETWEEN $2 AND $3
+       ORDER BY verse_number ASC`,
+      [surahNumber, startAyah, endAyah],
+    );
+    return rows.map((row) => ({
+      ...row, chapter_number: Number(row.chapter_number), verse_number: Number(row.verse_number),
+    }));
   }
 
   async saveQuranVerse(verse: QuranVerseRaw, embedding: number[]): Promise<void> {
@@ -426,60 +447,13 @@ export class RagService implements OnModuleInit {
   }
 
   async findQuranSurahByName(rawName: string): Promise<QuranSurahRaw | null> {
-    const queryName = this.normalizeQuranSurahName(rawName);
-    if (!queryName) return null;
-
-    const rows = await this.dataSource.query<
-      Array<{ surah_number: string; name_en: string; name_bn: string }>
-    >(
-      `SELECT surah_number, name_en, name_bn
-       FROM quran_surahs
-       WHERE embedding IS NOT NULL`,
-    );
-
-    const normalizedRows = rows.map((row) => ({
-      row,
-      normalizedEnglishName: this.normalizeQuranSurahName(row.name_en),
-      normalizedBanglaName: this.normalizeQuranSurahName(row.name_bn),
-    }));
-
-    const exactMatch = normalizedRows.find(
-      ({ normalizedEnglishName, normalizedBanglaName }) =>
-        queryName === normalizedEnglishName || queryName === normalizedBanglaName,
-    );
-
-    if (exactMatch) {
-      return {
-        surah_number: parseInt(exactMatch.row.surah_number, 10),
-        name_en: exactMatch.row.name_en,
-        name_bn: exactMatch.row.name_bn,
-      };
-    }
-
-    if (queryName.length < 5) return null;
-
-    const containedMatches = normalizedRows
-      .filter(
-        ({ normalizedEnglishName, normalizedBanglaName }) =>
-          queryName.includes(normalizedEnglishName) ||
-          queryName.includes(normalizedBanglaName) ||
-          normalizedEnglishName.includes(queryName) ||
-          normalizedBanglaName.includes(queryName),
-      )
-      .sort((a, b) => {
-        const aLength = Math.max(a.normalizedEnglishName.length, a.normalizedBanglaName.length);
-        const bLength = Math.max(b.normalizedEnglishName.length, b.normalizedBanglaName.length);
-        return bLength - aLength;
-      });
-
-    const match = containedMatches[0];
-    if (!match) return null;
-
-    return {
-      surah_number: parseInt(match.row.surah_number, 10),
-      name_en: match.row.name_en,
-      name_bn: match.row.name_bn,
-    };
+    const result = quranPassageResolver.resolve({
+      mode: 'text', target: { kind: 'surah_name', value: rawName },
+      ayahs: { kind: 'all' }, needsExplanation: false,
+    });
+    if (result.status !== 'resolved') return null;
+    const surah = QURAN_SURAHS.find((row) => row.surah_number === result.passage.surahNumber)!;
+    return { surah_number: surah.surah_number, name_en: surah.name_en, name_bn: surah.name_bn };
   }
 
   async searchQuranSurah(queryEmbedding: number[], limit = 1): Promise<QuranSurahSearchResult[]> {

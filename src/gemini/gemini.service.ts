@@ -9,6 +9,7 @@ import {
 } from '@google/generative-ai';
 import { McpService } from '../mcp/mcp.service';
 import { GeminiKeyService } from '../rag/services/gemini-key.service';
+import { canPlayQuran, parseQuranRequest, QuranRequest, ToolExecutionContext } from '../mcp/quran-request';
 
 export interface GeminiMessage {
   role: 'user' | 'model';
@@ -45,6 +46,7 @@ export type AgenticStreamEvent =
  */
 export type MessageIntent =
   | 'quran_recitation'
+  | 'quran_text'
   | 'prayer_time'
   | 'hijri_calendar'
   | 'greeting'
@@ -61,6 +63,7 @@ export type SupportedLanguage = 'ar' | 'bn' | 'en' | 'es' | 'fr' | 'id' | 'ru' |
 export interface IntentResult {
   intent: MessageIntent;
   language: SupportedLanguage;
+  quranRequest: QuranRequest | null;
 }
 
 interface GeminiTtsResponse {
@@ -162,15 +165,16 @@ export class GeminiService {
    * were found to misclassify greetings and identity questions in non-English languages.
    *
    * Returns an `IntentResult` with:
-   *   - `intent`   — one of 6 labels (see `MessageIntent`)
+   *   - `intent`   — one of 7 labels (see `MessageIntent`)
    *   - `language` — ISO-639-1 code of the detected message language (one of the 9 supported codes)
    *
    * On any error (network, rate-limit, parse failure) it logs a warning and returns
-   * `{ intent: 'general', language: 'en' }` so the main chat path is never blocked.
+   * `{ intent: 'general', language: 'en', quranRequest: null }` so the main chat path is never blocked.
    */
   async classifyIntent(message: string): Promise<IntentResult> {
     const VALID_INTENTS: MessageIntent[] = [
       'quran_recitation',
+      'quran_text',
       'prayer_time',
       'hijri_calendar',
       'greeting',
@@ -178,11 +182,11 @@ export class GeminiService {
       'general',
     ];
     const VALID_LANGUAGES: SupportedLanguage[] = ['ar', 'bn', 'en', 'es', 'fr', 'id', 'ru', 'tr', 'zh'];
-    const FALLBACK: IntentResult = { intent: 'general', language: 'en' };
+    const FALLBACK: IntentResult = { intent: 'general', language: 'en', quranRequest: null };
 
     const systemPrompt = [
       'You are an intent classification engine for an Islamic assistant chatbot called Noor AI.',
-      'Given the user message, return a JSON object with two fields: "intent" and "language".',
+      'Given the user message, return a JSON object with intent, language, and quranRequest.',
       '',
       'INTENT — choose exactly one:',
       '  - quran_recitation : ONLY when the user asks to play, hear, or recite an identified Quranic passage (tilawah/qirat/قراءة).',
@@ -192,6 +196,7 @@ export class GeminiService {
       '                       Reciter recommendations, supported-reciter questions, or listening/memorization preferences',
       '                       without a specific passage are general, even if they mention hearing Quran often.',
       '                       A generic request to play Quran without identifying a passage is general.',
+      '  - quran_text       : user requests Quran passage text (display/show/write/list/read without sound).',
       '  - prayer_time      : user asks for salah, namaz, or prayer times in any language',
       '  - hijri_calendar   : user asks about Hijri dates, Ramadan, Eid, Shawwal, Dhul Hijjah, or calendar conversion',
       '  - greeting         : ONLY pure social greetings and simple opener questions.',
@@ -223,8 +228,41 @@ export class GeminiService {
       '  id (Indonesian/Malay), ru (Russian), tr (Turkish), zh (Chinese).',
       '  If it does not match any, use "en".',
       '',
+      'QURAN REQUEST EXTRACTION:',
+      '  Return quranRequest: null for topics, reciter recommendations, and non-passage questions.',
+      '  For a specific passage request, explanation of a passage, or playback/display with a missing target, return:',
+      '  {mode:"text"|"audio"|"both",target:null|{kind:"surah_name"|"surah_number"|"named_passage",value:"verbatim target"},',
+      '   ayahs:{kind:"all"}|{kind:"range",start:number,end:number}|{kind:"last",count:number},needsExplanation:boolean}.',
+      '  Display/show/write/list -> text. Play/listen/hear/recite -> audio only if playback is requested.',
+      '  Read without a clear request for sound defaults to text. Explicit text plus playback -> both.',
+      '  Negated audio does not authorize playback. Mentioning audio or a reciter is not a playback request.',
+      '  Extract the supplied passage name VERBATIM from this message. Do not correct, replace, or map it to a surah number.',
+      '  surah_number is only for an explicit Surah/chapter number, never a verse count or an inferred number.',
+      '  Unknown names are still targets. Never infer Al-Fatihah from first seven ayahs.',
+      '  Omit command words and generic Surah/dua labels from target values, except a named alias such as dua of Yunus.',
+      '  First N -> range 1..N. Single ayah N -> range N..N. Last N -> last count N. No range -> all.',
+      '  Always include ayahs.kind, start, end, and count. Use null for unused fields.',
+      '  range example: {kind:"range",start:1,end:7,count:null}. Both endpoints are mandatory.',
+      '  all example: {kind:"all",start:null,end:null,count:null}.',
+      '  last example: {kind:"last",start:null,end:null,count:2}.',
+      '  Remove grammatical suffixes from a name only when the remaining target is still a literal substring of the message.',
+      '  Preserve invalid ranges, including fractions, for server validation; do not round, clamp, reorder, or silently fix numbers.',
+      '  needsExplanation is true for meaning, tafsir, ruling, evidence, virtues, or explanation.',
+      '  Use general intent when needsExplanation is true; otherwise text -> quran_text, audio/both -> quran_recitation.',
+      '  Generic Play Quran may stay general, but must carry an audio quranRequest with target:null.',
+      '  Examples:',
+      '  Display the first 7 Ayats of Allah -> text, surah_name Allah, range 1..7.',
+      '  Show the first seven ayahs of Al-Fatihah -> text, surah_name Al-Fatihah, range 1..7.',
+      '  Recite the first seven ayahs of Al-Fatihah -> audio, surah_name Al-Fatihah, range 1..7.',
+      '  Show Al-Fatihah, do not play audio -> text, surah_name Al-Fatihah, all.',
+      '  Play Quran -> audio, target:null, all.',
+      '  Show verses about Allah -> general, quranRequest:null (topic search).',
+      '  Recite Ayatul Kursi -> audio, named_passage Ayatul Kursi, all.',
+      '  Play Surah Yasin -> audio, surah_name Yasin, all.',
+      '  Show Surah 2 ayah 255 -> text, surah_number 2, range 255..255.',
+      '',
       'Rules:',
-      '  • Return ONLY: { "intent": "<label>", "language": "<code>" }',
+      '  • Return ONLY the JSON object with intent, language, quranRequest.',
       '  • No explanation, no markdown, no extra keys.',
     ].join('\n');
 
@@ -253,8 +291,34 @@ export class GeminiService {
                   type: 'string' as any,
                   enum: VALID_LANGUAGES,
                 },
+                quranRequest: {
+                  type: 'object', nullable: true,
+                  properties: {
+                    mode: { type: 'string', enum: ['text', 'audio', 'both'] },
+                    needsExplanation: { type: 'boolean' },
+                    target: {
+                      type: 'object', nullable: true,
+                      properties: {
+                        kind: { type: 'string', enum: ['surah_name', 'surah_number', 'named_passage'] },
+                        value: { type: 'string' },
+                      },
+                      required: ['kind', 'value'],
+                    },
+                    ayahs: {
+                      type: 'object',
+                      properties: {
+                        kind: { type: 'string', enum: ['all', 'range', 'last'] },
+                        start: { type: 'number', nullable: true },
+                        end: { type: 'number', nullable: true },
+                        count: { type: 'number', nullable: true },
+                      },
+                      required: ['kind', 'start', 'end', 'count'],
+                    },
+                  },
+                  required: ['mode', 'target', 'ayahs', 'needsExplanation'],
+                },
               },
-              required: ['intent', 'language'],
+              required: ['intent', 'language', 'quranRequest'],
             } as any,
             temperature: 0,
           },
@@ -262,7 +326,7 @@ export class GeminiService {
 
         const result = await model.generateContent(message);
         const raw = result.response.text().trim();
-        const parsed = JSON.parse(raw) as { intent?: string; language?: string };
+        const parsed = JSON.parse(raw) as { intent?: string; language?: string; quranRequest?: unknown };
 
         const intent = (VALID_INTENTS as string[]).includes(parsed?.intent ?? '')
           ? (parsed.intent as MessageIntent)
@@ -273,10 +337,19 @@ export class GeminiService {
 
         if (!intent) {
           this.logger.warn(`classifyIntent: unexpected intent "${String(parsed?.intent)}" — falling back to general`);
-          return { intent: 'general', language };
+          return { intent: 'general', language, quranRequest: null };
         }
 
-        return { intent, language };
+        const quranRequest = parseQuranRequest(parsed.quranRequest, message);
+        if (!quranRequest && (intent === 'quran_recitation' || intent === 'quran_text')) {
+          throw new Error('Quran intent requires structured request information');
+        }
+        return {
+          intent: quranRequest && !quranRequest.needsExplanation
+            ? quranRequest.mode === 'text' ? 'quran_text' : 'quran_recitation'
+            : intent,
+          language, quranRequest,
+        };
       } catch (err) {
         if (this.isRateLimitError(err) && id) {
           this.logger.warn(`Intent key ${id.slice(0, 8)}… rate-limited, rotating...`);
@@ -428,6 +501,7 @@ export class GeminiService {
     systemPrompt: string,
     history: GeminiMessage[],
     tools: GeminiTool[],
+    context?: ToolExecutionContext,
   ): Promise<AgenticLoopResult> {
     const totalKeys = (await this.geminiKeyService.getStats()).total || 1;
     let lastError: Error = new Error('No keys tried');
@@ -435,7 +509,7 @@ export class GeminiService {
     for (let attempt = 0; attempt < totalKeys + 1; attempt++) {
       const { id, apiKey } = await this.nextKey();
       try {
-        return await this.runLoopWithKey(systemPrompt, history, tools, apiKey);
+        return await this.runLoopWithKey(systemPrompt, history, tools, apiKey, context);
       } catch (err) {
         lastError = err as Error;
         if (this.isRateLimitError(err) && id) {
@@ -456,7 +530,9 @@ export class GeminiService {
     history: GeminiMessage[],
     tools: GeminiTool[],
     apiKey: string,
+    context?: ToolExecutionContext,
   ): Promise<AgenticLoopResult> {
+    tools = tools.filter((tool) => tool.name !== 'get_quran_recitation' || canPlayQuran(context));
     const functionDeclarations = tools.map((t) => ({
       name: t.name,
       description: t.description,
@@ -511,12 +587,11 @@ export class GeminiService {
       const responses = await Promise.all(
         functionCallParts.map(async (part) => {
           const { name, args } = part.functionCall!;
-          this.logger.log(`Tool call: ${name}(${JSON.stringify(args)})`);
-          const toolResult = await this.mcpService.executeTool(
-            name,
-            args as Record<string, string>,
-          );
-          this.logger.log(`Tool result [${name}]: ${JSON.stringify(toolResult)}`);
+          const allowed = tools.some((tool) => tool.name === name);
+          this.logger.log(`Tool call: ${name}; allowed=${allowed}`);
+          const toolResult = allowed
+            ? await this.mcpService.executeTool(name, args as Record<string, string>, context)
+            : { error: `Tool is not allowed for this turn: ${name}` };
           const toolMedia = this.extractToolMedia(toolResult);
           return { name, toolResult, toolMedia };
         }),
@@ -545,6 +620,7 @@ export class GeminiService {
     systemPrompt: string,
     history: GeminiMessage[],
     tools: GeminiTool[],
+    context?: ToolExecutionContext,
   ): AsyncGenerator<AgenticStreamEvent> {
     const totalKeys = (await this.geminiKeyService.getStats()).total || 1;
     let lastError: Error = new Error('No keys tried');
@@ -552,7 +628,7 @@ export class GeminiService {
     for (let attempt = 0; attempt < totalKeys + 1; attempt++) {
       const { id, apiKey } = await this.nextKey();
       try {
-        yield* this.runStreamWithKey(systemPrompt, history, tools, apiKey);
+        yield* this.runStreamWithKey(systemPrompt, history, tools, apiKey, context);
         return;
       } catch (err) {
         lastError = err as Error;
@@ -574,7 +650,9 @@ export class GeminiService {
     history: GeminiMessage[],
     tools: GeminiTool[],
     apiKey: string,
+    context?: ToolExecutionContext,
   ): AsyncGenerator<AgenticStreamEvent> {
+    tools = tools.filter((tool) => tool.name !== 'get_quran_recitation' || canPlayQuran(context));
     const functionDeclarations = tools.map((t) => ({
       name: t.name,
       description: t.description,
@@ -689,12 +767,11 @@ export class GeminiService {
       const responses = await Promise.all(
         functionCallParts.map(async (part) => {
           const { name, args } = part.functionCall!;
-          this.logger.log(`Tool call: ${name}(${JSON.stringify(args)})`);
-          const toolResult = await this.mcpService.executeTool(
-            name,
-            args as Record<string, string>,
-          );
-          this.logger.log(`Tool result [${name}]: ${JSON.stringify(toolResult)}`);
+          const allowed = tools.some((tool) => tool.name === name);
+          this.logger.log(`Tool call: ${name}; allowed=${allowed}`);
+          const toolResult = allowed
+            ? await this.mcpService.executeTool(name, args as Record<string, string>, context)
+            : { error: `Tool is not allowed for this turn: ${name}` };
           const toolMedia = this.extractToolMedia(toolResult);
           return { name, toolResult, toolMedia };
         }),

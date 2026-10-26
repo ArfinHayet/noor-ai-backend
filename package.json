@@ -9,7 +9,8 @@
     "start:prod": "node dist/main",
     "migration:run": "npx typeorm-ts-node-commonjs migration:run -d src/data-source.ts",
     "migration:revert": "npx typeorm-ts-node-commonjs migration:revert -d src/data-source.ts",
-    "migration:generate": "npx typeorm-ts-node-commonjs migration:generate -d src/data-source.ts"
+    "migration:generate": "npx typeorm-ts-node-commonjs migration:generate -d src/data-source.ts",
+    "test:quran-routing": "ts-node src/scripts/test-quran-routing.ts"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",

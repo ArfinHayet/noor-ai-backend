@@ -1,7 +1,7 @@
 export const ISLAMIC_TOOLS = [
   {
     name: 'search_quran_by_topic',
-    description: `Search the Quran by topic or keyword using semantic search across all languages. ALWAYS use this tool when the user asks about any Quranic topic, verse, or teaching. NEVER pick surah/ayah from memory. Returns top matching verses with Arabic text and translation in the specified language.`,
+    description: `Search the Quran by topic or keyword using semantic search across all languages. Use this tool for Quranic topics and evidence. For an exact requested passage, use get_quran_passage instead. NEVER pick surah/ayah from memory. Returns top matching verses with Arabic text and translation in the specified language.`,
     parameters: {
       type: 'object',
       properties: {
@@ -77,8 +77,18 @@ export const ISLAMIC_TOOLS = [
     },
   },
   {
+    name: 'get_quran_passage',
+    description: 'Retrieve the exact validated Quran passage requested by the user, with Arabic and stored translation. Use for display/show/write requests and passage explanations. The server supplies the validated reference; do not substitute a different passage. Pure passage display does not require topic or Hadith searches.',
+    parameters: {
+      type: 'object',
+      properties: {
+        language: { type: 'string', description: 'Detected user language; the server context takes precedence.' },
+      },
+    },
+  },
+  {
     name: 'get_quran_recitation',
-    description: 'Get audio for a specific Quranic passage, including a Surah, Ayah/range, named verse such as Ayatul Kursi, or recognizable Quranic dua phrase. Use for actual play/listen/recite requests, not for questions asking which reciter Noor AI supports. Pass the user-provided passage phrase exactly as written in surahName so the resolver can map named verses and dua phrases to their source Ayahs; use surahNumber only when the user gave a clear number. If the user requests audio but gives no passage, call without passage arguments so it can ask for clarification.',
+    description: 'Play the server-validated Quran passage only when the current user explicitly requests audio. Never use for display/show/write/read requests without sound, negated playback, or reciter recommendations. Passage identity and range come from server context and cannot be changed by tool arguments.',
     parameters: {
       type: 'object',
       properties: {
@@ -117,7 +127,7 @@ export const ISLAMIC_TOOLS = [
         },
         surahName: {
           type: 'string',
-          description: 'Optional raw surah name or phrase from the user in any language. Do not normalize it.',
+          description: 'Exact canonical surah name or supported alias. Do not guess unknown names. The validated user passage takes precedence when present.',
         },
         startAyah: {
           type: 'string',

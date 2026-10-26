@@ -5,6 +5,8 @@ import { ISLAMIC_TOOLS } from '../mcp/tools/islamic.tools';
 import { McpService } from '../mcp/mcp.service';
 import { QURAN_AUDIO_RECITER } from '../mcp/quran-audio.constants';
 import { GeoLocation } from '../common/services/geo.service';
+import { canPlayQuran, quranPassageResolver, ToolExecutionContext } from '../mcp/quran-request';
+import { quranClarificationReply } from '../mcp/quran-replies';
 
 const BASE_SYSTEM_PROMPT = `You are an Islamic scholar assistant. You ONLY answer questions related to Islam, including:
 - Quran, Hadith, Fiqh, Aqeedah, Islamic history
@@ -62,15 +64,19 @@ LANGUAGE DETECTION:
 - CRITICAL: ALWAYS write your ENTIRE response in the same language the user used — this includes explanations, Quran translations, AND hadith text. Tool results are only raw data; you must translate any English or Arabic content from tools into the user's language before including it in the response. Never output English sentences to a user who wrote in Bengali, Turkish, or any other language.
 
 MANDATORY TOOL USAGE — FOLLOW THESE EVERY TIME:
-For ANY Islamic teaching, ruling, worship, history, Quran, or Hadith question — even if the user does NOT explicitly mention Quran or Hadith — you MUST call BOTH search tools before composing your answer. The user asking "নিসাব পরিমাণ সম্পদ কত?" or "What is the ruling on fasting?" is the same as asking for Quran and Hadith evidence. Always search both. This does not apply to a pure Noor AI capability question about which reciter its audio system supports; answer that from RECITER AVAILABILITY without search tools.
+For ANY Islamic teaching, ruling, worship, history, Quran, or Hadith question — even if the user does NOT explicitly mention Quran or Hadith — you MUST call BOTH search tools before composing your answer. The user asking "নিসাব পরিমাণ সম্পদ কত?" or "What is the ruling on fasting?" is the same as asking for Quran and Hadith evidence. Always search both. This does not apply to pure exact Quran passage display/playback or clarification: use the exact passage tools, and never topic search to choose a requested surah. It also does not apply to a pure Noor AI capability question about which reciter its audio system supports; answer that from RECITER AVAILABILITY without search tools.
 
 For real-time utility questions like prayer times, current Hijri date, Islamic calendar dates, Gregorian/Hijri conversion, Ramadan/Eid dates, or "when will Eid be?", call the specialized time/calendar tool first. Quran and Hadith searches are not required for these utility lookups unless the user also asks for evidence, rulings, virtues, or explanation.
 
-For Quran audio requests in ANY language, call "get_quran_recitation" when the user asks to play, hear, or recite an identified passage. Targets include Surahs, Ayahs/ranges, named verses such as Ayatul Kursi, and recognizable Quranic dua names or phrases. Do not use Quran/Hadith search for pure audio playback requests unless the user also asks for explanation, translation, virtues, ruling, or evidence. Pass the user's passage phrase exactly as written in "surahName" unless the user gave a clear numeric Surah/chapter number, in which case pass "surahNumber". If the user asks to play Quran but does not identify a passage, call "get_quran_recitation" without passage arguments and ask for clarification. A question about available/recommended reciters without a passage is informational and must not call the audio tool.
+For Quran audio requests in ANY language, call "get_quran_recitation" when the user asks to play, hear, or recite an identified passage. Targets include Surahs, Ayahs/ranges, named verses such as Ayatul Kursi, and recognizable Quranic dua names or phrases. Do not use Quran/Hadith search for pure audio playback requests unless the user also asks for explanation, translation, virtues, ruling, or evidence. The server supplies the validated reference and range. Tool arguments cannot change that reference. If the user asks to play Quran but does not identify a passage, ask for clarification without calling the audio tool. A question about available/recommended reciters without a passage is informational and must not call the audio tool.
 
 1. QURAN VERSES:
+   - For an exact passage display request, use get_quran_passage with the server-validated reference. No Hadith/topic search is needed for pure display.
+   - Display/show/write/list/read without a request for sound means text only. Never call get_quran_recitation for it.
+   - Unknown names require clarification. Never infer Al-Fatihah from first seven ayahs.
+   - For explanation of a validated passage, retrieve get_quran_passage and use the evidence tools as needed.
    - NEVER quote or reference a Quran verse from memory
-   - ALWAYS call "search_quran_by_topic" for every Islamic subject-matter question that needs Quranic evidence, regardless of whether the user mentions the Quran
+   - Call "search_quran_by_topic" for topical Islamic evidence questions; exact passage display uses get_quran_passage
    - Do not call it for a pure Noor AI reciter-availability question; answer using RECITER AVAILABILITY
    - Pass the detected language code as the "language" parameter so you get the correct translation
    - Only include a verse in your answer AFTER the tool returns it
@@ -106,8 +112,8 @@ For Quran audio requests in ANY language, call "get_quran_recitation" when the u
 5. QURAN RECITATION:
    - Call "get_quran_recitation" for actual audio requests with an identified Quranic passage: a Surah, Ayah/range, named verse (e.g. Ayatul Kursi), or recognizable Quranic dua title/phrase
    - A question asking which reciter is supported or recommended is informational; answer that Noor AI currently supports ${QURAN_AUDIO_RECITER.name} and do not call the audio tool unless the user also requests playback
-   - Do not correct or normalize passage names yourself; pass the user's phrase as "surahName" so the resolver can map named verses and dua phrases to their source Ayahs
-   - Pass "surahNumber" only when the user gave an explicit Surah/chapter number
+   - Do not correct passage names or substitute references; use the server-validated Quran request
+   - The server resolves only canonical names and curated aliases; unresolved names require clarification
    - If the user requests audio but does not identify a passage, ask which passage they want rather than treating the rest of their sentence as a Surah name
    - If the tool cannot resolve a named passage, ask the user to clarify the passage name or reference
    - If the tool returns media, briefly introduce the recitation in the user's language and do not invent another audio source
@@ -291,23 +297,58 @@ export class ChatService {
     }
   }
 
-  private async getDirectQuranRecitation(message: string, language = 'en'): Promise<ChatResponse> {
-    const result = await this.mcpService.executeTool('get_quran_recitation', {
-      surahName: message,
-      language,
-    });
+  private prepareQuranRequest(analysis: IntentResult): ToolExecutionContext {
+    const request = analysis.quranRequest;
+    if (!request) return { quran: null, language: analysis.language };
+    const resolution = quranPassageResolver.resolve(request);
+    const reference = resolution.status === 'resolved'
+      ? `${resolution.passage.surahNumber}:${resolution.passage.startAyah}-${resolution.passage.endAyah}` : 'none';
+    this.logger.log(`Quran request: mode=${request.mode}; resolution=${resolution.status}; reference=${reference}`);
+    return { quran: { request, resolution }, language: analysis.language };
+  }
 
-    if (isQuranRecitationToolResult(result)) {
-      const media = isQuranRecitationMedia(result.media) ? result.media : undefined;
-      const reply = result.reply.trim() || (media ? getMediaFallbackReply(media) : result.reply);
-      return { reply, source: 'model', similarity: null, media };
+  private async handleDirectQuranRequest(context: ToolExecutionContext): Promise<ChatResponse | null> {
+    if (!context.quran) return null;
+    const { request, resolution } = context.quran;
+    const language = context.language ?? 'en';
+    if (resolution.status !== 'resolved') {
+      return { reply: quranClarificationReply(request, resolution, language), source: 'model', similarity: null };
     }
+    if (request.needsExplanation) return null;
+    const replies: string[] = [];
+    let media: QuranRecitationMedia | undefined;
+    if (request.mode === 'text' || request.mode === 'both') {
+      const text = await this.mcpService.executeTool('get_quran_passage', { language }, context);
+      if (!isQuranRecitationToolResult(text)) {
+        return { reply: 'error' in text ? String(text.error) : 'Unable to retrieve passage.', source: 'model', similarity: null };
+      }
+      replies.push(text.reply);
+      if (!('verses' in text)) return { reply: text.reply, source: 'model', similarity: null };
+    }
+    if (canPlayQuran(context)) {
+      const audio = await this.mcpService.executeTool('get_quran_recitation', { language }, context);
+      if (isQuranRecitationToolResult(audio)) {
+        replies.push(audio.reply);
+        if (isQuranRecitationMedia(audio.media)) media = audio.media;
+      } else if ('error' in audio) replies.push(String(audio.error));
+    }
+    return { reply: replies.join('\n\n'), source: 'model', similarity: null, ...(media ? { media } : {}) };
+  }
 
-    const error = result && typeof result === 'object' && 'error' in result
-      ? String((result as { error: unknown }).error)
-      : 'Failed to get Quran recitation.';
+  private toolsForTurn(intent: MessageIntent, context: ToolExecutionContext) {
+    if (intent === 'greeting' || intent === 'off_topic') return [];
+    return ISLAMIC_TOOLS.filter((tool) =>
+      (tool.name !== 'get_quran_recitation' || canPlayQuran(context))
+      && (tool.name !== 'get_quran_passage' || context.quran?.resolution.status === 'resolved'));
+  }
 
-    return { reply: error, source: 'model', similarity: null };
+  private quranPromptContext(context: ToolExecutionContext): string {
+    const quran = context.quran;
+    if (quran?.resolution.status !== 'resolved') return '';
+    return `\n\nSERVER-VALIDATED QURAN REQUEST:\nOutput: ${quran.request.mode}\n`
+      + `Passage: ${JSON.stringify(quran.resolution.passage)}\n`
+      + 'Retrieve get_quran_passage for the exact requested text. Do not change the passage. '
+      + 'Only request playback when Output is audio or both.';
   }
 
   private buildPromptForIntent(
@@ -353,26 +394,28 @@ export class ChatService {
 
   async chat(userId: string, message: string, location?: GeoLocation | null): Promise<ChatResponse> {
     // 1. Classify intent with AI (works for any language; falls back to general on error)
-    const { intent, language }: IntentResult = await this.geminiService.classifyIntent(message);
+    const analysis = await this.geminiService.classifyIntent(message);
+    const { intent, language } = analysis;
+    const context = this.prepareQuranRequest(analysis);
     const normalizedMessage = this.normalizeQuery(message);
 
-    // 2. Short-circuit: Quran recitation — fetch audio directly without the full agentic loop
-    if (intent === 'quran_recitation') {
-      const result = await this.getDirectQuranRecitation(message, language);
-      this.addToHistory(userId, message, result.reply);
-      return result;
+    const direct = await this.handleDirectQuranRequest(context);
+    if (direct) {
+      this.addToHistory(userId, message, direct.reply);
+      return direct;
     }
 
     // 3. Determine whether to skip the RAG cache (real-time or media intents)
-    const skipCache = intent === 'prayer_time' || intent === 'hijri_calendar';
+    const skipCache = !!context.quran || intent === 'prayer_time' || intent === 'hijri_calendar';
     const embedding = skipCache ? [] : await this.geminiService.generateEmbedding(normalizedMessage);
 
     // 4. Search RAG cache
     if (!skipCache) {
       try {
         const cached = await this.ragService.searchSimilar(embedding);
-        if (cached) {
+        if (cached && !isQuranRecitationMedia(cached.media)) {
           this.logger.log(`Cache hit for user ${userId}: similarity=${cached.similarity}`);
+          this.addToHistory(userId, message, cached.answer);
           return { reply: cached.answer, source: 'cache', similarity: cached.similarity, media: cached.media };
         }
       } catch (err) {
@@ -391,14 +434,15 @@ export class ChatService {
     }
 
     // 6. Select tools & build custom system prompt
-    const useTools = (intent === 'greeting' || intent === 'off_topic') ? [] : ISLAMIC_TOOLS;
-    const systemPrompt = this.buildPromptForIntent(intent, language, location);
+    const useTools = this.toolsForTurn(intent, context);
+    const systemPrompt = this.buildPromptForIntent(intent, language, location) + this.quranPromptContext(context);
 
     // 7. Run agentic loop
     const agentResult = await this.geminiService.runAgenticLoop(
       systemPrompt,
       [...userHistory],
       useTools,
+      context,
     );
     const media = agentResult.media?.find(isChatMedia);
     const reply = agentResult.text.trim() || (media ? getMediaFallbackReply(media) : agentResult.text);
@@ -418,37 +462,32 @@ export class ChatService {
 
   async *chatStream(userId: string, message: string, location?: GeoLocation | null): AsyncGenerator<StreamChunk> {
     // 1. Classify intent with AI (works for any language; falls back to general on error)
-    const { intent, language }: IntentResult = await this.geminiService.classifyIntent(message);
+    const analysis = await this.geminiService.classifyIntent(message);
+    const { intent, language } = analysis;
+    const context = this.prepareQuranRequest(analysis);
     const normalizedMessage = this.normalizeQuery(message);
 
 
-    // Build history
-    if (!this.history.has(userId)) this.history.set(userId, []);
-    const userHistory = this.history.get(userId) as GeminiMessage[];
-    userHistory.push({ role: 'user', parts: [{ text: message }] });
-    if (userHistory.length > MAX_HISTORY_MESSAGES) userHistory.splice(0, userHistory.length - MAX_HISTORY_MESSAGES);
-
-
-    // 2. Short-circuit: Quran recitation
-    if (intent === 'quran_recitation') {
-      const result = await this.getDirectQuranRecitation(message, language);
-      this.addToHistory(userId, message, result.reply);
-      if (result.media) yield { type: 'media', media: result.media };
-      yield { type: 'chunk', text: result.reply };
-      yield { type: 'done', source: result.source, similarity: result.similarity, media: result.media };
+    const direct = await this.handleDirectQuranRequest(context);
+    if (direct) {
+      this.addToHistory(userId, message, direct.reply);
+      if (direct.media) yield { type: 'media', media: direct.media };
+      yield { type: 'chunk', text: direct.reply };
+      yield { type: 'done', source: direct.source, similarity: direct.similarity, media: direct.media };
       return;
     }
 
     // 3. Determine whether to skip the RAG cache
-    const skipCache = intent === 'prayer_time' || intent === 'hijri_calendar';
+    const skipCache = !!context.quran || intent === 'prayer_time' || intent === 'hijri_calendar';
     const embedding = skipCache ? [] : await this.geminiService.generateEmbedding(normalizedMessage);
 
     // Cache hit — yield full answer as one chunk
     if (!skipCache) {
       try {
         const cached = await this.ragService.searchSimilar(embedding);
-        if (cached) {
+        if (cached && !isQuranRecitationMedia(cached.media)) {
           this.logger.log(`Cache hit for user ${userId}: similarity=${cached.similarity}`);
+          this.addToHistory(userId, message, cached.answer);
           if (cached.media) {
             yield { type: 'media', media: cached.media };
           }
@@ -461,9 +500,15 @@ export class ChatService {
       }
     }
 
+    // Only append the user here after direct and cached turns are complete.
+    if (!this.history.has(userId)) this.history.set(userId, []);
+    const userHistory = this.history.get(userId) as GeminiMessage[];
+    userHistory.push({ role: 'user', parts: [{ text: message }] });
+    if (userHistory.length > MAX_HISTORY_MESSAGES) userHistory.splice(0, userHistory.length - MAX_HISTORY_MESSAGES);
+
     // Select tools & build custom system prompt
-    const useTools = (intent === 'greeting' || intent === 'off_topic') ? [] : ISLAMIC_TOOLS;
-    const systemPrompt = this.buildPromptForIntent(intent, language, location);
+    const useTools = this.toolsForTurn(intent, context);
+    const systemPrompt = this.buildPromptForIntent(intent, language, location) + this.quranPromptContext(context);
 
     // Stream from Gemini, accumulate full reply for cache + history.
     // If the agentic loop fails (e.g. context too large after several Q&A rounds),
@@ -477,6 +522,7 @@ export class ChatService {
         systemPrompt,
         [...history],
         useTools,
+        context,
       )) {
         if (event.type === 'media' && isChatMedia(event.media)) {
           media = event.media;

@@ -5,11 +5,15 @@ import axios from 'axios';
 import {
   RagService,
   HadithSearchResult,
-  QuranSurahRaw,
-  QuranSurahSearchResult,
 } from '../rag/rag.service';
 import { GeminiKeyService } from '../rag/services/gemini-key.service';
 import { QURAN_AUDIO_RECITER } from './quran-audio.constants';
+import { SURAH_VERSE_COUNTS } from './quran-catalog';
+import {
+  canPlayQuran, QuranPassageResult, QuranRequest, QuranResolution,
+  quranPassageResolver, ResolvedQuranPassage, ToolExecutionContext,
+} from './quran-request';
+import { localizedSurahName, quranClarificationReply, quranLabels } from './quran-replies';
 
 interface PrayerTimesResponse {
   data: {
@@ -122,18 +126,8 @@ interface QuranTafsirResult {
   media?: QuranTafsirMedia;
 }
 
-interface QuranSurahRerankResult {
-  surahNumber: number | null;
-  confidence: 'high' | 'medium' | 'low';
-}
-
-interface ParsedQuranQuery {
-  surahNumber: number | null;
-  startAyah: number | null;
-  endAyah: number | null;
-}
-
 type ToolResult =
+  | QuranPassageResult
   | QuranResult[]
   | HadithResult[]
   | Record<string, string>
@@ -142,21 +136,6 @@ type ToolResult =
   | QuranTafsirResult
   | NotFoundResult
   | ErrorResult;
-
-const SURAH_VERSE_COUNTS = [
-  7, 286, 200, 176, 120, 165, 206, 75, 129, 109,
-  123, 111, 43, 52, 99, 128, 111, 110, 98, 135,
-  112, 78, 118, 64, 77, 227, 93, 88, 69, 60,
-  34, 30, 73, 54, 45, 83, 182, 88, 75, 85,
-  54, 53, 89, 59, 37, 35, 38, 29, 18, 45,
-  60, 49, 62, 55, 78, 96, 29, 22, 24, 13,
-  14, 11, 11, 18, 12, 12, 30, 52, 52, 44,
-  28, 28, 20, 56, 40, 31, 50, 40, 46, 42,
-  29, 19, 36, 25, 22, 17, 19, 26, 30, 20,
-  15, 21, 11, 8, 8, 19, 5, 8, 8, 11,
-  11, 8, 3, 9, 5, 4, 7, 3, 6, 3,
-  5, 4, 5, 6
-];
 
 function getGlobalAyahNumber(surahNumber: number, ayahNumber: number): number {
   let globalNumber = 0;
@@ -298,7 +277,11 @@ export class McpService {
     throw lastError;
   }
 
-  async executeTool(toolName: string, toolInput: Record<string, string>): Promise<ToolResult> {
+  async executeTool(
+    toolName: string,
+    toolInput: Record<string, string>,
+    context?: ToolExecutionContext,
+  ): Promise<ToolResult> {
     switch (toolName) {
       case 'search_quran_by_topic':
         return this.searchQuranByTopic(toolInput.keyword, toolInput.language);
@@ -308,84 +291,28 @@ export class McpService {
         return this.getPrayerTimes(toolInput.city, toolInput.country);
       case 'get_hijri_calendar':
         return this.getHijriCalendar(toolInput);
-      case 'get_quran_recitation':
-        return this.getQuranRecitation(toolInput);
+      case 'get_quran_recitation': {
+        if (!canPlayQuran(context) || context?.quran?.resolution.status !== 'resolved') {
+          this.logger.warn('Blocked Quran audio call: no validated playback authorization');
+          return { error: 'Quran playback requires an explicit audio request and a validated passage.' };
+        }
+        return this.getQuranRecitation(
+          context.quran.resolution.passage,
+          context.language ?? toolInput.language ?? 'en',
+          context.quran.request.ayahs.kind === 'all' && context.quran.request.target?.kind !== 'named_passage',
+        );
+      }
+      case 'get_quran_passage': {
+        if (context?.quran?.resolution.status !== 'resolved') {
+          return { error: 'An exact Quran passage requires a validated user target.' };
+        }
+        return this.getQuranPassage(context.quran.resolution.passage, context.language ?? toolInput.language ?? 'en');
+      }
       case 'get_tafsir':
-        return this.getTafsir(toolInput);
+        return this.getTafsir(toolInput, context);
       default:
         return { error: `Unknown tool: ${toolName}` };
     }
-  }
-
-  private async parseQuranRecitationQuery(
-    query: string,
-  ): Promise<ParsedQuranQuery> {
-    const prompt =
-      `You are an expert Quran recitation parser.\n` +
-      `Your task is to parse a user's request for Quran audio and extract the source Surah number and any specific Ayah or range of Ayahs.\n` +
-      `The target may be a Surah, an Ayah, a well-known named verse, or a recognizable Quranic dua phrase; it does not need to be called a Surah.\n` +
-      `User request: ${JSON.stringify(query)}\n\n` +
-      `Rules:\n` +
-      `1. Identify the Surah number (1 to 114) from the request. If the name of the Surah is given, map it to its canonical number (e.g., Al-Fatihah is 1, Al-Baqarah is 2, Ya-Sin is 36, etc.).\n` +
-      `2. Identify the start and end Ayah numbers (1-based indices) if specified. If only a single Ayah is requested (e.g. "ayah 255"), both startAyah and endAyah should be that number.\n` +
-      `3. For famous verses and recognizable Quranic dua phrases, resolve them to their exact source Surah and Ayah range even if the user does not say "Surah" or "Ayah":\n` +
-      `   - "Ayat al-Kursi" / "Ayatul Kursi" / "آية الكرسي" / "আয়াতুল কুরসি" -> Surah 2, Ayah 255 to 255\n` +
-      `   - "Amanar Rasulu" / "আমানার রাসুলু" -> Surah 2, Ayah 285 to 286\n` +
-      `   - "Last two verses of Surah Al-Baqarah" -> Surah 2, Ayah 285 to 286\n` +
-      `   - "Last ten verses of Ali 'Imran" -> Surah 3, Ayah 190 to 200\n` +
-      `4. For a recognizable Quranic dua title or quoted phrase, resolve the Quranic verse or range containing it. If the target is ambiguous or is not identifiable as Quranic, return null for surahNumber rather than guessing.\n` +
-      `5. If no specific Ayah or range is requested, set startAyah and endAyah to null.\n` +
-      `6. Return only strict JSON in this exact format:\n` +
-      `   {"surahNumber": number | null, "startAyah": number | null, "endAyah": number | null}`;
-
-    const modelName = this.configService.get<string>('gemini.chatModel') ?? 'gemini-2.5-flash';
-    const maxAttempts = (await this.geminiKeyService.getStats()).total || 1;
-    let lastError: Error = new Error('No keys tried');
-
-    for (let attempt = 0; attempt < maxAttempts + 1; attempt++) {
-      const { id, apiKey } = await this.getGeminiApiKey();
-
-      try {
-        const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            responseMimeType: 'application/json' as any,
-          },
-        });
-        const response = await model.generateContent(prompt);
-        const text = response.response.text();
-        const jsonText = text.trim().replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
-        const parsed = JSON.parse(jsonText) as Partial<ParsedQuranQuery>;
-
-        const surahNumber =
-          typeof parsed.surahNumber === 'number' && Number.isInteger(parsed.surahNumber) && parsed.surahNumber >= 1 && parsed.surahNumber <= 114
-            ? parsed.surahNumber
-            : null;
-
-        const startAyah =
-          typeof parsed.startAyah === 'number' && Number.isInteger(parsed.startAyah) && parsed.startAyah >= 1
-            ? parsed.startAyah
-            : null;
-
-        const endAyah =
-          typeof parsed.endAyah === 'number' && Number.isInteger(parsed.endAyah) && parsed.endAyah >= 1
-            ? parsed.endAyah
-            : null;
-
-        return { surahNumber, startAyah, endAyah };
-      } catch (error) {
-        lastError = error as Error;
-        if (this.isRateLimitError(error) && id) {
-          this.logger.warn(`MCP query parser key ${id.slice(0, 8)}… rate-limited, rotating...`);
-          await this.geminiKeyService.markRateLimited(id);
-        } else {
-          break;
-        }
-      }
-    }
-
-    throw lastError;
   }
 
   private buildQuranAudioUrlForAyah(surahNumber: number, ayahNumber: number): string {
@@ -397,243 +324,75 @@ export class McpService {
     return `https://cdn.islamic.network/quran/audio-surah/${QURAN_AUDIO_RECITER.bitrate}/${QURAN_AUDIO_RECITER.edition}/${surahNumber}.mp3`;
   }
 
-  private buildQuranRecitationResult(surah: QuranSurahRaw): QuranRecitationResult {
+  private getQuranRecitation(
+    passage: ResolvedQuranPassage,
+    language: string,
+    fullSurah: boolean,
+  ): QuranRecitationResult {
+    const { surahNumber, surahName, startAyah, endAyah } = passage;
+    // Named passages may be supplied under a surah-name extraction too.
+    fullSurah = fullSurah && startAyah === 1 && endAyah === SURAH_VERSE_COUNTS[surahNumber - 1];
+    const reciterName = QURAN_AUDIO_RECITER.name;
+    const audioUrls = fullSurah ? undefined : Array.from(
+      { length: endAyah - startAyah + 1 },
+      (_, index) => this.buildQuranAudioUrlForAyah(surahNumber, startAyah + index),
+    );
     return {
-      reply: `Here is Surah ${surah.name_en} recited by ${QURAN_AUDIO_RECITER.name}.`,
+      reply: getRecitationReply(
+        localizedSurahName(surahNumber, language), reciterName,
+        fullSurah ? null : startAyah, fullSurah ? null : endAyah, language,
+      ),
       media: {
-        type: 'quran_recitation',
-        surahNumber: surah.surah_number,
-        surahName: surah.name_en,
-        reciterName: QURAN_AUDIO_RECITER.name,
-        audioUrl: this.buildQuranAudioUrl(surah.surah_number),
+        type: 'quran_recitation', surahNumber, surahName, reciterName,
+        audioUrl: fullSurah ? this.buildQuranAudioUrl(surahNumber) : audioUrls![0],
+        ...(audioUrls ? { audioUrls, startAyah, endAyah } : {}),
         source: QURAN_AUDIO_RECITER.source,
       },
     };
   }
 
-  private getQuranRecitationClarificationReply(): QuranRecitationResult {
-    return {
-      reply:
-        'Which surah would you like me to recite? For example: Al-Fatihah, Ya-Sin, Ar-Rahman, or Al-Mulk.',
-    };
-  }
-
-  private getQuranRecitationNotFoundReply(): QuranRecitationResult {
-    return {
-      reply:
-        'I could not find that surah. Please clarify the surah name or provide the surah number.',
-    };
-  }
-
-  private parseQuranSurahRerankResponse(text: string): QuranSurahRerankResult | null {
-    const jsonText = text.trim().replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
-
+  private async getQuranPassage(
+    passage: ResolvedQuranPassage,
+    language: string,
+  ): Promise<QuranPassageResult | QuranRecitationResult | ErrorResult> {
+    const labels = quranLabels(language);
     try {
-      const parsed = JSON.parse(jsonText) as Partial<QuranSurahRerankResult>;
-      const confidence = parsed.confidence;
-      const surahNumber =
-        typeof parsed.surahNumber === 'number' && Number.isInteger(parsed.surahNumber)
-          ? parsed.surahNumber
-          : null;
-
-      if (confidence !== 'high' && confidence !== 'medium' && confidence !== 'low') return null;
-
-      return { surahNumber, confidence };
-    } catch {
-      return null;
-    }
-  }
-
-  private async rerankQuranSurahCandidates(
-    rawName: string,
-    candidates: QuranSurahSearchResult[],
-  ): Promise<QuranSurahRaw | null> {
-    if (candidates.length === 0) return null;
-
-    const candidateLines = candidates
-      .map(
-        (candidate) =>
-          `- surahNumber=${candidate.surah_number}, name_en="${candidate.name_en}", name_bn="${candidate.name_bn}", similarity=${candidate.similarity.toFixed(4)}`,
-      )
-      .join('\n');
-
-    const prompt =
-      `You resolve Quran recitation requests to one of the provided candidate surahs only.\n` +
-      `User request: ${JSON.stringify(rawName)}\n\n` +
-      `Candidates:\n${candidateLines}\n\n` +
-      `Rules:\n` +
-      `- Use only the candidate list. Do not choose a surah number that is not in the candidates.\n` +
-      `- The user may include command words such as recite/play/listen or Bangla equivalents; infer the intended surah name from the request.\n` +
-      `- If the intended surah is clear, return high confidence.\n` +
-      `- If the intended surah is ambiguous or absent, return null with low confidence.\n` +
-      `- Return only strict JSON in this exact shape: {"surahNumber":114,"confidence":"high"} or {"surahNumber":null,"confidence":"low"}`;
-
-    const modelName = this.configService.get<string>('gemini.chatModel') ?? 'gemini-2.5-flash';
-    const maxAttempts = (await this.geminiKeyService.getStats()).total || 1;
-    let lastError: Error = new Error('No keys tried');
-
-    for (let attempt = 0; attempt < maxAttempts + 1; attempt++) {
-      const { id, apiKey } = await this.getGeminiApiKey();
-
-      try {
-        const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: modelName });
-        const response = await model.generateContent(prompt);
-        const parsed = this.parseQuranSurahRerankResponse(response.response.text());
-
-        if (!parsed || parsed.confidence === 'low' || parsed.surahNumber === null) return null;
-
-        return candidates.find((candidate) => candidate.surah_number === parsed.surahNumber) ?? null;
-      } catch (error) {
-        lastError = error as Error;
-        if (this.isRateLimitError(error) && id) {
-          this.logger.warn(`MCP rerank key ${id.slice(0, 8)}… rate-limited, rotating...`);
-          await this.geminiKeyService.markRateLimited(id);
-        } else {
-          break;
-        }
-      }
-    }
-
-    throw lastError;
-  }
-
-  private async getQuranRecitation(input: Record<string, string>): Promise<QuranRecitationResult | ErrorResult> {
-    try {
-      const language = input.language?.trim() || 'en';
-
-      let surahNumber: number | null = null;
-      let startAyah: number | null = null;
-      let endAyah: number | null = null;
-
-      // 1. If startAyah and endAyah are passed directly (e.g. by agent tool call)
-      if (input.startAyah) {
-        startAyah = Number(input.startAyah);
-      }
-      if (input.endAyah) {
-        endAyah = Number(input.endAyah);
-      }
-
-      // 2. Resolve surahNumber
-      const rawNumber = input.surahNumber?.trim();
-      const numberValue = Number(rawNumber);
-      if (rawNumber && Number.isInteger(numberValue) && numberValue >= 1 && numberValue <= 114) {
-        surahNumber = numberValue;
-      }
-
-      const rawName = input.surahName?.trim();
-
-      // If we don't have surahNumber but we have rawName, try to find/parse it
-      if (!surahNumber && rawName) {
-        // Fast-path: Check exact/contained match in local DB
-        const nameMatch = await this.ragService.findQuranSurahByName(rawName);
-        if (nameMatch) {
-          surahNumber = nameMatch.surah_number;
-        } else {
-          // Parser-path: Parse using Gemini
-          const parsed = await this.parseQuranRecitationQuery(rawName);
-          if (parsed.surahNumber) {
-            surahNumber = parsed.surahNumber;
-            if (parsed.startAyah && !startAyah) {
-              startAyah = parsed.startAyah;
-            }
-            if (parsed.endAyah && !endAyah) {
-              endAyah = parsed.endAyah;
-            }
-          }
-        }
-      }
-
-      // If we STILL don't have surahNumber but we have rawName, try embedding search + rerank as fallback
-      if (!surahNumber && rawName) {
-        const embedding = await this.embedWithRotation(rawName);
-        const candidates = await this.ragService.searchQuranSurahCandidates(embedding, 8);
-        const reranked = await this.rerankQuranSurahCandidates(rawName, candidates);
-        if (reranked) {
-          surahNumber = reranked.surah_number;
-        }
-      }
-
-      // If no surahName and no surahNumber, ask for clarification
-      if (!surahNumber) {
-        if (!rawName) {
-          return this.getQuranRecitationClarificationReply();
-        }
-        return this.getQuranRecitationNotFoundReply();
-      }
-
-      // Retrieve the surah from DB
-      const surah = await this.ragService.getQuranSurahByNumber(surahNumber);
-      if (!surah) {
-        return this.getQuranRecitationNotFoundReply();
-      }
-
-      // Validate ayah bounds
-      const maxVerses = SURAH_VERSE_COUNTS[surah.surah_number - 1];
-      if (startAyah && (startAyah < 1 || startAyah > maxVerses)) {
-        const nameLocalized = language === 'bn' ? surah.name_bn : surah.name_en;
-        const msg = language === 'bn'
-          ? `সূরা ${nameLocalized}-এ কেবল ${maxVerses}টি আয়াত রয়েছে। অনুগ্রহ করে ১ থেকে ${maxVerses}-এর মধ্যে আয়াত নম্বর বলুন।`
-          : `Surah ${nameLocalized} only has ${maxVerses} verses. Please request verses between 1 and ${maxVerses}.`;
-        return { reply: msg };
-      }
-
-      if (endAyah) {
-        if (endAyah < 1) endAyah = 1;
-        if (endAyah > maxVerses) endAyah = maxVerses;
-      }
-
-      if (startAyah && endAyah && startAyah > endAyah) {
-        const temp = startAyah;
-        startAyah = endAyah;
-        endAyah = temp;
-      }
-
-      // Build the recitation media result
-      const nameLocalized = language === 'bn' ? surah.name_bn : surah.name_en;
-      const reciterName = QURAN_AUDIO_RECITER.name;
-
-      let reply = '';
-      let media: QuranRecitationMedia;
-
-      if (startAyah) {
-        const actualEndAyah = endAyah || startAyah;
-        const audioUrl = this.buildQuranAudioUrlForAyah(surah.surah_number, startAyah);
-        const audioUrls: string[] = [];
-        for (let a = startAyah; a <= actualEndAyah; a++) {
-          audioUrls.push(this.buildQuranAudioUrlForAyah(surah.surah_number, a));
-        }
-
-        reply = getRecitationReply(nameLocalized, reciterName, startAyah, actualEndAyah, language);
-        media = {
-          type: 'quran_recitation',
-          surahNumber: surah.surah_number,
-          surahName: surah.name_en,
-          reciterName,
-          audioUrl,
-          audioUrls,
-          startAyah,
-          endAyah: actualEndAyah,
-          source: QURAN_AUDIO_RECITER.source,
-        };
-      } else {
-        reply = getRecitationReply(nameLocalized, reciterName, null, null, language);
-        media = {
-          type: 'quran_recitation',
-          surahNumber: surah.surah_number,
-          surahName: surah.name_en,
-          reciterName,
-          audioUrl: this.buildQuranAudioUrl(surah.surah_number),
-          source: QURAN_AUDIO_RECITER.source,
-        };
-      }
-
-      return { reply, media };
+      const rows = await this.ragService.getQuranPassage(
+        passage.surahNumber, passage.startAyah, passage.endAyah, language,
+      );
+      const complete = rows.length === passage.endAyah - passage.startAyah + 1
+        && rows.every((row, index) => row.chapter_number === passage.surahNumber
+          && row.verse_number === passage.startAyah + index && !!row.text_ar?.trim());
+      if (!complete) return { reply: labels.unavailable };
+      const verses = rows.map((row) => ({
+        ayahNumber: row.verse_number, text_ar: row.text_ar, translation: row.translation,
+      }));
+      const reply = verses.map((verse) => {
+        const reference = `${localizedSurahName(passage.surahNumber, language)} (${passage.surahNumber}:${verse.ayahNumber})`;
+        const translation = language === 'ar' ? '' :
+          `\n\n${labels.translation}: ${verse.translation?.trim() || labels.missingTranslation}`;
+        return `**${reference}**\n\n${verse.text_ar}${translation}`;
+      }).join('\n\n');
+      return { reply, passage, verses };
     } catch (error) {
-      this.logger.warn(`Quran recitation lookup failed: ${(error as Error).message}`);
-      return {
-        error: `Failed to get Quran recitation: ${(error as Error).message}`,
-      };
+      this.logger.warn(`Exact Quran lookup failed: ${(error as Error).message}`);
+      return { reply: labels.unavailable };
     }
+  }
+
+  private resolveTafsirInput(input: Record<string, string>, context?: ToolExecutionContext): {
+    request: QuranRequest; resolution: QuranResolution;
+  } {
+    if (context?.quran) return context.quran;
+    const request: QuranRequest = {
+      mode: 'text', needsExplanation: true,
+      target: input.surahName ? { kind: 'surah_name', value: input.surahName }
+        : input.surahNumber ? { kind: 'surah_number', value: input.surahNumber } : null,
+      ayahs: input.startAyah !== undefined || input.endAyah !== undefined
+        ? { kind: 'range', start: Number(input.startAyah ?? input.endAyah), end: Number(input.endAyah ?? input.startAyah) }
+        : { kind: 'all' },
+    };
+    return { request, resolution: quranPassageResolver.resolve(request) };
   }
 
   private async searchQuranByTopic(
@@ -840,94 +599,20 @@ export class McpService {
     }
   }
 
-  private async getTafsir(input: Record<string, string>): Promise<QuranTafsirResult | ErrorResult> {
+  private async getTafsir(input: Record<string, string>, context?: ToolExecutionContext): Promise<QuranTafsirResult | ErrorResult> {
     try {
-      const language = input.language?.trim() || 'en';
+      const language = context?.language ?? (input.language?.trim() || 'en');
 
-      let surahNumber: number | null = null;
-      let startAyah: number | null = null;
-      let endAyah: number | null = null;
-
-      // 1. If startAyah and endAyah are passed directly
-      if (input.startAyah) {
-        startAyah = Number(input.startAyah);
+      const { request, resolution } = this.resolveTafsirInput(input, context);
+      if (resolution.status !== 'resolved') {
+        return { reply: quranClarificationReply(request, resolution, language) };
       }
-      if (input.endAyah) {
-        endAyah = Number(input.endAyah);
-      }
-
-      // 2. Resolve surahNumber
-      const rawNumber = input.surahNumber?.trim();
-      const numberValue = Number(rawNumber);
-      if (rawNumber && Number.isInteger(numberValue) && numberValue >= 1 && numberValue <= 114) {
-        surahNumber = numberValue;
-      }
-
-      const rawName = input.surahName?.trim();
-
-      // If we don't have surahNumber but we have rawName, try to find/parse it
-      if (!surahNumber && rawName) {
-        const nameMatch = await this.ragService.findQuranSurahByName(rawName);
-        if (nameMatch) {
-          surahNumber = nameMatch.surah_number;
-        } else {
-          const parsed = await this.parseQuranRecitationQuery(rawName);
-          if (parsed.surahNumber) {
-            surahNumber = parsed.surahNumber;
-            if (parsed.startAyah && !startAyah) {
-              startAyah = parsed.startAyah;
-            }
-            if (parsed.endAyah && !endAyah) {
-              endAyah = parsed.endAyah;
-            }
-          }
-        }
-      }
-
-      // If we STILL don't have surahNumber but we have rawName, try embedding search + rerank as fallback
-      if (!surahNumber && rawName) {
-        const embedding = await this.embedWithRotation(rawName);
-        const candidates = await this.ragService.searchQuranSurahCandidates(embedding, 8);
-        const reranked = await this.rerankQuranSurahCandidates(rawName, candidates);
-        if (reranked) {
-          surahNumber = reranked.surah_number;
-        }
-      }
-
-      if (!surahNumber) {
-        return {
-          reply: language === 'bn'
-            ? 'আপনি কোন সূরার তাফসীর জানতে চাচ্ছেন? যেমন: সূরা ফাতিহা, সূরা ইয়াসিন, সূরা আল-বাকারাহ ইত্যাদি।'
-            : 'Which surah would you like to view the Tafsir for? For example: Al-Fatihah, Ya-Sin, Al-Baqarah, or Al-Mulk.',
-        };
-      }
-
-      // Retrieve the surah from DB to get names
-      const surah = await this.ragService.getQuranSurahByNumber(surahNumber);
-      if (!surah) {
-        return {
-          reply: language === 'bn'
-            ? 'দুঃখিত, সূরাটি খুঁজে পাওয়া যায়নি।'
-            : 'Sorry, I could not find that surah.',
-        };
-      }
-
-      // Validate/normalize bounds
-      const maxVerses = SURAH_VERSE_COUNTS[surah.surah_number - 1];
-      if (startAyah && (startAyah < 1 || startAyah > maxVerses)) {
-        startAyah = 1;
-      }
-      if (endAyah && (endAyah < 1 || endAyah > maxVerses)) {
-        endAyah = maxVerses;
-      }
-      if (!startAyah) startAyah = 1;
-      if (!endAyah) endAyah = maxVerses;
-
-      if (startAyah > endAyah) {
-        const temp = startAyah;
-        startAyah = endAyah;
-        endAyah = temp;
-      }
+      const { surahNumber, startAyah, endAyah } = resolution.passage;
+      const surah = {
+        surah_number: surahNumber,
+        name_en: resolution.passage.surahName,
+        name_bn: localizedSurahName(surahNumber, 'bn'),
+      };
 
       const count = endAyah - startAyah + 1;
 

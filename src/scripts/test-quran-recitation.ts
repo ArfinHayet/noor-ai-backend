@@ -22,6 +22,9 @@ interface RecitationCase {
   expectedMedia?: ExpectedMedia;
   expectedReciter?: string;
   expectClarification?: boolean;
+  expectedTextRange?: { surahNumber: number; start: number; end: number };
+  expectedReply?: RegExp;
+  expectTopicSearch?: boolean;
 }
 
 interface ToolCallRecord {
@@ -64,8 +67,76 @@ const CASES: RecitationCase[] = [
   {
     name: 'generic recitation request needs clarification',
     question: 'Can you recite Quran for me?',
-    expectedIntent: 'general',
+    expectedIntent: 'quran_recitation',
     expectClarification: true,
+  },
+  {
+    name: 'unknown Allah surah display', question: 'Display the first 7 Ayats of Allah',
+    expectedIntent: 'quran_text', expectClarification: true, expectedReply: /There is no surah named “Allah/,
+  },
+  {
+    name: 'unknown Allah surah audio', question: 'Recite the first 7 Ayats of Allah',
+    expectedIntent: 'quran_recitation', expectClarification: true, expectedReply: /There is no surah named “Allah/,
+  },
+  {
+    name: 'exact verse display', question: 'Display Al-Fatihah 1–7', expectedIntent: 'quran_text',
+    expectedTextRange: { surahNumber: 1, start: 1, end: 7 },
+  },
+  {
+    name: 'exact range audio', question: 'Recite Al-Fatihah 1–7', expectedIntent: 'quran_recitation',
+    expectedMedia: { surahNumber: 1, startAyah: 1, endAyah: 7 },
+  },
+  {
+    name: 'combined output', question: 'Show and play Al-Fatihah 1–7', expectedIntent: 'quran_recitation',
+    expectedTextRange: { surahNumber: 1, start: 1, end: 7 },
+    expectedMedia: { surahNumber: 1, startAyah: 1, endAyah: 7 },
+  },
+  {
+    name: 'negated audio', question: 'Show Al-Fatihah, do not play audio', expectedIntent: 'quran_text',
+    expectedTextRange: { surahNumber: 1, start: 1, end: 7 },
+  },
+  {
+    name: 'missing text target', question: 'Display the first seven ayahs',
+    expectedIntent: 'quran_text', expectClarification: true,
+  },
+  {
+    name: 'unknown typo', question: 'Display Surah Fatihx', expectedIntent: 'quran_text', expectClarification: true,
+  },
+  {
+    name: 'Arabic display', question: 'اعرض سورة الفاتحة', expectedIntent: 'quran_text',
+    expectedTextRange: { surahNumber: 1, start: 1, end: 7 },
+  },
+  {
+    name: 'Bengali display', question: 'সূরা আল-ফাতিহার প্রথম ৭ আয়াত দেখাও', expectedIntent: 'quran_text',
+    expectedTextRange: { surahNumber: 1, start: 1, end: 7 },
+  },
+  {
+    name: 'reversed range', question: 'Display Al-Fatihah ayahs 7 to 1', expectedIntent: 'quran_text',
+    expectedReply: /between 1 and 7/,
+  },
+  {
+    name: 'out of bounds range', question: 'Display Al-Fatihah ayahs 1 to 8', expectedIntent: 'quran_text',
+    expectedReply: /between 1 and 7/,
+  },
+  {
+    name: 'last two ayahs', question: 'Display the last two ayahs of Al-Baqarah', expectedIntent: 'quran_text',
+    expectedTextRange: { surahNumber: 2, start: 285, end: 286 },
+  },
+  {
+    name: 'topic search about Allah', question: 'Show verses about Allah', expectedIntent: 'general',
+    expectTopicSearch: true,
+  },
+  {
+    name: 'read defaults to text', question: 'Read Al-Fatihah', expectedIntent: 'quran_text',
+    expectedTextRange: { surahNumber: 1, start: 1, end: 7 },
+  },
+  {
+    name: 'explicit chapter number', question: 'Show Surah 2 ayah 255', expectedIntent: 'quran_text',
+    expectedTextRange: { surahNumber: 2, start: 255, end: 255 },
+  },
+  {
+    name: 'fractional range', question: 'Display Al-Fatihah ayahs 1.5 to 3', expectedIntent: 'quran_text',
+    expectedReply: /between 1 and 7/,
   },
 ];
 
@@ -101,6 +172,22 @@ function assertCaseResult(
       assert.equal(recitationMedia.endAyah, testCase.expectedMedia.endAyah);
     }
     assert.equal(recitationCalls.length, 1, 'expected exactly one recitation tool call');
+  }
+
+  if (!testCase.expectedMedia) {
+    assert.equal(recitationMedia, undefined, 'unexpected audio media');
+    assert.equal(recitationCalls.length, 0, 'unexpected audio tool call');
+  }
+  if (testCase.expectedReply) assert.match(result.reply, testCase.expectedReply);
+  if (testCase.expectedTextRange) {
+    const { surahNumber, start, end } = testCase.expectedTextRange;
+    const references = Array.from(result.reply.matchAll(/\((\d+):(\d+)\)/g), (match) => [Number(match[1]), Number(match[2])]);
+    assert.deepEqual(references, Array.from({ length: end - start + 1 }, (_, index) => [surahNumber, start + index]));
+    assert.equal(toolCalls.filter((call) => call.toolName === 'get_quran_passage').length, 1);
+  }
+
+  if (testCase.expectTopicSearch) {
+    assert.ok(toolCalls.some((call) => call.toolName === 'search_quran_by_topic'));
   }
 
   if (testCase.expectedReciter) {
@@ -153,6 +240,13 @@ async function main(): Promise<void> {
   if (!app) throw new Error('Nest application context was not created');
 
   const failures: string[] = [];
+  const selectedCases = process.env.QURAN_SMOKE_FILTER
+    ? CASES.filter((testCase) => new RegExp(process.env.QURAN_SMOKE_FILTER!).test(testCase.name))
+    : CASES;
+  if (!selectedCases.length) {
+    await app.close();
+    throw new Error('No smoke cases matched QURAN_SMOKE_FILTER');
+  }
 
   try {
     const chatService = app.get(ChatService);
@@ -181,41 +275,45 @@ async function main(): Promise<void> {
     const toolCalls: ToolCallRecord[] = [];
     let activeCaseName = '';
     const originalExecuteTool = mcpService.executeTool.bind(mcpService);
-    mcpService.executeTool = async (toolName, input) => {
+    mcpService.executeTool = async (toolName, input, context) => {
       toolCalls.push({ caseName: activeCaseName, toolName, input: { ...input } });
-      return originalExecuteTool(toolName, input);
+      return originalExecuteTool(toolName, input, context);
     };
 
     let caseFailures = 0;
-    for (const testCase of CASES) {
-      activeCaseName = testCase.name;
-      const callsBefore = toolCalls.length;
-      try {
-        const userId = `quran-recitation-smoke-${Date.now()}-${caseFailures}-${Math.random().toString(36).slice(2, 8)}`;
-        const result = await collectChatStream(chatService, userId, testCase.question);
-        const caseToolCalls = toolCalls.slice(callsBefore);
-        assertCaseResult(testCase, intents.get(testCase.question), result, caseToolCalls);
-        console.log(`PASS ${testCase.name}`);
-        console.log(`  question: ${testCase.question}`);
-        console.log(`  reply: ${result.reply.replace(/\s+/g, ' ').slice(0, 220)}`);
-        if (result.media?.type === 'quran_recitation') {
-          console.log(`  media: Surah ${result.media.surahNumber}, reciter ${result.media.reciterName}`);
+    for (const mode of ['chat', 'stream'] as const) {
+      for (const testCase of selectedCases) {
+        activeCaseName = `${mode}: ${testCase.name}`;
+        const callsBefore = toolCalls.length;
+        try {
+          const userId = `quran-recitation-smoke-${Date.now()}-${caseFailures}-${Math.random().toString(36).slice(2, 8)}`;
+          const result: CaseResult = mode === 'stream'
+            ? await collectChatStream(chatService, userId, testCase.question)
+            : { ...await chatService.chat(userId, testCase.question), errors: [] };
+          const caseToolCalls = toolCalls.slice(callsBefore);
+          assertCaseResult(testCase, intents.get(testCase.question), result, caseToolCalls);
+          console.log(`PASS ${activeCaseName}`);
+          console.log(`  question: ${testCase.question}`);
+          console.log(`  reply: ${result.reply.replace(/\s+/g, ' ').slice(0, 220)}`);
+          if (result.media?.type === 'quran_recitation') {
+            console.log(`  media: Surah ${result.media.surahNumber}, reciter ${result.media.reciterName}`);
+          }
+        } catch (error) {
+          caseFailures++;
+          const message = error instanceof Error ? error.message : String(error);
+          failures.push(`${activeCaseName}: ${message}`);
+          console.error(`FAIL ${activeCaseName}: ${message}`);
         }
-      } catch (error) {
-        caseFailures++;
-        const message = error instanceof Error ? error.message : String(error);
-        failures.push(`${testCase.name}: ${message}`);
-        console.error(`FAIL ${testCase.name}: ${message}`);
       }
     }
 
     if (failures.length > 0) {
-      console.error(`\n${failures.length} of ${CASES.length} recitation smoke cases failed.`);
+      console.error(`\n${failures.length} of ${selectedCases.length * 2} recitation smoke cases failed.`);
       process.exitCode = 1;
       return;
     }
 
-    console.log(`\nAll ${CASES.length} Quran recitation smoke cases passed.`);
+    console.log(`\nAll ${selectedCases.length * 2} Quran recitation smoke cases passed.`);
   } finally {
     await app.close();
   }
