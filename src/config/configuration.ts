@@ -5,7 +5,7 @@ export default () => ({
   privateKey: process.env.PRIVATE_KEY,
   gemini: {
     apiKey: process.env.GEMINI_API_KEY,
-    chatModel: 'gemini-2.5-flash',
+    chatModel: 'gemini-3.5-flash-lite',
     ttsModel: process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts',
     embeddingModel: 'gemini-embedding-001',
   },

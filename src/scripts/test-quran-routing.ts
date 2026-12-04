@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import * as assert from 'node:assert/strict';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { Content, GoogleGenerativeAI } from '@google/generative-ai';
 import { DataSource } from 'typeorm';
 import axios from 'axios';
 import { ChatService, ChatMedia } from '../chat/chat.service';
@@ -276,6 +276,96 @@ async function main(): Promise<void> {
   });
 
   for (const streaming of [false, true]) {
+    await test(`${streaming ? 'stream' : 'chat'} replays signed tool turns in Gemini requests`, async () => {
+      const userTurn = { role: 'user' as const, parts: [{ text: 'Show evidence and prayer times' }] };
+      const parallelParts = [
+        {
+          functionCall: { name: 'search_quran_by_topic', args: { keyword: 'patience' }, id: 'q1' },
+          thoughtSignature: 'cXVyb24=',
+        },
+        { functionCall: { name: 'search_hadith_by_topic', args: { keyword: 'patience' }, id: 'h1' } },
+        { text: '' },
+      ];
+      const prayerParts = [
+        { functionCall: { name: 'get_prayer_times', args: { city: 'Dhaka', country: 'Bangladesh' } }, thoughtSignature: 'cHJheWVy' },
+        { text: '' },
+      ];
+      const answerParts = [
+        { thought: true, text: 'Internal model text' },
+        { text: 'The evidence ' },
+        { text: 'and prayer times are available.' },
+      ];
+      const turns = [parallelParts, prayerParts, answerParts];
+      const requests: Content[][] = [];
+      const toolCalls: Array<{ name: string; args: Record<string, string> }> = [];
+      const service = new GeminiService(config, {
+        executeTool: async (name: string, args: Record<string, string>) => {
+          toolCalls.push({ name, args });
+          return { source: name };
+        },
+      } as unknown as McpService, keys);
+
+      const originalFetch = globalThis.fetch;
+      const previousModelFactory = GoogleGenerativeAI.prototype.getGenerativeModel;
+      GoogleGenerativeAI.prototype.getGenerativeModel = originalModelFactory;
+      try {
+        globalThis.fetch = async (url, init) => {
+          const endpoint = new URL(String(url));
+          assert.equal(endpoint.hostname, 'generativelanguage.googleapis.com');
+          assert.equal(endpoint.pathname, `/v1beta/models/gemini-3.5-flash-lite:${streaming ? 'streamGenerateContent' : 'generateContent'}`);
+          const parts = turns[requests.length];
+          assert.ok(parts, 'unexpected additional Gemini request');
+          requests.push((JSON.parse(String(init?.body)) as { contents: Content[] }).contents);
+
+          if (!streaming) {
+            return Response.json({ candidates: [{ index: 0, content: { role: 'model', parts } }] });
+          }
+          const frames = parts.map((part) => ({
+            candidates: [{ index: 0, content: { role: 'model', parts: [part] } }],
+          }));
+          return new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(''));
+        };
+
+        let reply = '';
+        if (streaming) {
+          const chunks: string[] = [];
+          for await (const event of service.runAgenticLoopStream('test', [userTurn], ISLAMIC_TOOLS)) {
+            if (event.type === 'chunk') chunks.push(event.text);
+          }
+          assert.deepEqual(chunks, ['The evidence ', 'and prayer times are available.']);
+          reply = chunks.join('');
+        } else {
+          reply = (await service.runAgenticLoop('test', [userTurn], ISLAMIC_TOOLS)).text;
+        }
+
+        const resultPart = (name: string, id?: string) => ({
+          functionResponse: { name, ...(id ? { id } : {}), response: { result: JSON.stringify({ source: name }) } },
+        });
+        const parallelTurn = [
+          { role: 'model', parts: parallelParts },
+          { role: 'user', parts: [resultPart('search_quran_by_topic', 'q1'), resultPart('search_hadith_by_topic', 'h1')] },
+        ];
+        assert.deepEqual(requests, [
+          [userTurn],
+          [userTurn, ...parallelTurn],
+          [
+            userTurn, ...parallelTurn,
+            { role: 'model', parts: prayerParts },
+            { role: 'user', parts: [resultPart('get_prayer_times')] },
+          ],
+        ]);
+        assert.deepEqual(toolCalls, [
+          { name: 'search_quran_by_topic', args: { keyword: 'patience' } },
+          { name: 'search_hadith_by_topic', args: { keyword: 'patience' } },
+          { name: 'get_prayer_times', args: { city: 'Dhaka', country: 'Bangladesh' } },
+        ]);
+        assert.equal(reply, 'The evidence and prayer times are available.');
+      } finally {
+        globalThis.fetch = originalFetch;
+        GoogleGenerativeAI.prototype.getGenerativeModel = previousModelFactory;
+      }
+    });
+
     await test(`${streaming ? 'stream' : 'chat'} agent blocks undeclared and unauthorized tool calls`, async () => {
       calls.length = 0;
       let iteration = 0;
@@ -286,14 +376,14 @@ async function main(): Promise<void> {
             { functionCall: { name: 'undeclared_tool', args: {} } },
           ] } }], text: () => '' }
         : { candidates: [{ content: { parts: [{ text: 'Please clarify your request.' }] } }], text: () => 'Please clarify your request.' };
-      installModel({ startChat: () => ({
-        sendMessage: async (message: unknown) => { responses.push(message); return { response: makeResponse() }; },
-        sendMessageStream: async (message: unknown) => {
-          responses.push(message);
+      installModel({
+        generateContent: async (body: unknown) => { responses.push(body); return { response: makeResponse() }; },
+        generateContentStream: async (body: unknown) => {
+          responses.push(body);
           const response = makeResponse();
           return { response: Promise.resolve(response), stream: (async function* () { yield response; })() };
         },
-      }) });
+      });
       const history: GeminiMessage[] = [{ role: 'user', parts: [{ text: 'Show Al-Fatihah' }] }];
       if (streaming) {
         for await (const event of gemini.runAgenticLoopStream('test', history, ISLAMIC_TOOLS, context(request('Al-Fatihah')))) {
@@ -365,14 +455,15 @@ async function main(): Promise<void> {
             ] } }], text: () => '' }
           : { candidates: [{ content: { parts: [{ text: 'Explanation from the stored passage.' }] } }], text: () => 'Explanation from the stored passage.' };
         installModel({
-          generateContent: async () => ({ response: { text: () => JSON.stringify({ intent: 'general', language: 'en', quranRequest: extracted }) } }),
-          startChat: () => ({
-            sendMessage: async () => ({ response: next() }),
-            sendMessageStream: async () => {
-              const response = next();
-              return { response: Promise.resolve(response), stream: (async function* () { yield response; })() };
-            },
+          generateContent: async (input: unknown) => ({
+            response: typeof input === 'string'
+              ? { text: () => JSON.stringify({ intent: 'general', language: 'en', quranRequest: extracted }) }
+              : next(),
           }),
+          generateContentStream: async () => {
+            const response = next();
+            return { response: Promise.resolve(response), stream: (async function* () { yield response; })() };
+          },
         });
         let media: ChatMedia | undefined;
         if (streaming) {

@@ -4,8 +4,11 @@ import axios from 'axios';
 import {
   GoogleGenerativeAI,
   Content,
+  FunctionCall,
   FunctionDeclaration,
   FunctionCallingMode,
+  GenerativeModel,
+  Part,
 } from '@google/generative-ai';
 import { McpService } from '../mcp/mcp.service';
 import { GeminiKeyService } from '../rag/services/gemini-key.service';
@@ -34,6 +37,12 @@ export interface AgenticLoopResult {
 export type AgenticStreamEvent =
   | { type: 'chunk'; text: string }
   | { type: 'media'; media: unknown };
+
+type AgentPart = Part & {
+  thought?: boolean;
+  thoughtSignature?: string;
+  functionCall?: FunctionCall & { id?: string };
+};
 
 /**
  * Represents the detected intent of a user's message.
@@ -128,7 +137,8 @@ export class GeminiService {
     private readonly mcpService: McpService,
     private readonly geminiKeyService: GeminiKeyService,
   ) {
-    this.chatModel = this.configService.get<string>('gemini.chatModel') ?? 'gemini-2.5-flash';
+    this.chatModel =
+      this.configService.get<string>('gemini.chatModel') ?? 'gemini-3.5-flash-lite';
     this.ttsModel =
       this.configService.get<string>('gemini.ttsModel') ?? 'gemini-2.5-flash-preview-tts';
     this.embeddingModel =
@@ -509,7 +519,15 @@ export class GeminiService {
     for (let attempt = 0; attempt < totalKeys + 1; attempt++) {
       const { id, apiKey } = await this.nextKey();
       try {
-        return await this.runLoopWithKey(systemPrompt, history, tools, apiKey, context);
+        let text = '';
+        const media: unknown[] = [];
+        for await (const event of this.runTurnsWithKey(
+          systemPrompt, history, tools, apiKey, false, context,
+        )) {
+          if (event.type === 'chunk') text += event.text;
+          else media.push(event.media);
+        }
+        return { text, media: media.length ? media : undefined };
       } catch (err) {
         lastError = err as Error;
         if (this.isRateLimitError(err) && id) {
@@ -525,97 +543,6 @@ export class GeminiService {
     throw new HttpException('Chat service unavailable', HttpStatus.BAD_GATEWAY);
   }
 
-  private async runLoopWithKey(
-    systemPrompt: string,
-    history: GeminiMessage[],
-    tools: GeminiTool[],
-    apiKey: string,
-    context?: ToolExecutionContext,
-  ): Promise<AgenticLoopResult> {
-    tools = tools.filter((tool) => tool.name !== 'get_quran_recitation' || canPlayQuran(context));
-    const functionDeclarations = tools.map((t) => ({
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters,
-    })) as unknown as FunctionDeclaration[];
-
-    const modelOptions: any = {
-      model: this.chatModel,
-      systemInstruction: systemPrompt,
-    };
-
-    if (functionDeclarations.length > 0) {
-      modelOptions.tools = [{ functionDeclarations }];
-      modelOptions.toolConfig = { functionCallingConfig: { mode: FunctionCallingMode.AUTO } };
-    }
-
-    const model = new GoogleGenerativeAI(apiKey).getGenerativeModel(modelOptions);
-
-    // Exclude the last user message from history — it will be sent via sendMessage
-    const sdkHistory: Content[] = history.slice(0, -1).map((m) => ({
-      role: m.role,
-      parts: m.parts.map((p) => {
-        if (p.functionCall) return { functionCall: p.functionCall };
-        if (p.functionResponse)
-          return {
-            functionResponse: {
-              name: p.functionResponse.name,
-              response: p.functionResponse.response,
-            },
-          };
-        return { text: p.text ?? '' };
-      }),
-    }));
-
-    const chatSession = model.startChat({ history: sdkHistory });
-    const maxIterations = 10;
-
-    // Send only the current (last) user message
-    const lastUserMessage = history[history.length - 1];
-    const userText = lastUserMessage?.parts.find((p) => p.text)?.text ?? '';
-    let result = await chatSession.sendMessage(userText);
-    const media: unknown[] = [];
-
-    for (let i = 0; i < maxIterations; i++) {
-      const parts = result.response.candidates?.[0]?.content?.parts ?? [];
-      const functionCallParts = parts.filter((p) => 'functionCall' in p && p.functionCall);
-
-      if (functionCallParts.length === 0) {
-        return { text: sanitizeModelOutput(result.response.text()), media: media.length ? media : undefined };
-      }
-
-      const responses = await Promise.all(
-        functionCallParts.map(async (part) => {
-          const { name, args } = part.functionCall!;
-          const allowed = tools.some((tool) => tool.name === name);
-          this.logger.log(`Tool call: ${name}; allowed=${allowed}`);
-          const toolResult = allowed
-            ? await this.mcpService.executeTool(name, args as Record<string, string>, context)
-            : { error: `Tool is not allowed for this turn: ${name}` };
-          const toolMedia = this.extractToolMedia(toolResult);
-          return { name, toolResult, toolMedia };
-        }),
-      );
-
-      for (const res of responses) {
-        if (res.toolMedia) {
-          media.push(res.toolMedia);
-        }
-      }
-
-      result = await chatSession.sendMessage(
-        responses.map((res) => ({
-          functionResponse: {
-            name: res.name,
-            response: { result: JSON.stringify(res.toolResult) },
-          },
-        })),
-      );
-    }
-
-    return { text: sanitizeModelOutput(result.response.text()), media: media.length ? media : undefined };
-  }
-
   async *runAgenticLoopStream(
     systemPrompt: string,
     history: GeminiMessage[],
@@ -628,7 +555,7 @@ export class GeminiService {
     for (let attempt = 0; attempt < totalKeys + 1; attempt++) {
       const { id, apiKey } = await this.nextKey();
       try {
-        yield* this.runStreamWithKey(systemPrompt, history, tools, apiKey, context);
+        yield* this.runTurnsWithKey(systemPrompt, history, tools, apiKey, true, context);
         return;
       } catch (err) {
         lastError = err as Error;
@@ -645,153 +572,119 @@ export class GeminiService {
     throw new HttpException('Chat service unavailable', HttpStatus.BAD_GATEWAY);
   }
 
-  private async *runStreamWithKey(
+  private async readAgentTurn(
+    model: GenerativeModel,
+    contents: Content[],
+    streaming: boolean,
+  ): Promise<AgentPart[]> {
+    if (!streaming) {
+      const { response } = await model.generateContent({ contents });
+      response.text(); // Surface blocked responses through the SDK helper.
+      return response.candidates?.[0]?.content?.parts ?? [];
+    }
+
+    const { stream, response } = await model.generateContentStream({ contents });
+    // The raw stream preserves part metadata. Observe rejections from the SDK's
+    // parallel aggregate promise while letting the iterator surface stream errors.
+    void response.catch(() => undefined);
+
+    const parts: AgentPart[] = [];
+    for await (const chunk of stream) {
+      chunk.text(); // Surface blocked responses before executing tools.
+      parts.push(...(chunk.candidates?.[0]?.content?.parts ?? []));
+    }
+    return parts;
+  }
+
+  private async *runTurnsWithKey(
     systemPrompt: string,
     history: GeminiMessage[],
     tools: GeminiTool[],
     apiKey: string,
+    streaming: boolean,
     context?: ToolExecutionContext,
   ): AsyncGenerator<AgenticStreamEvent> {
-    tools = tools.filter((tool) => tool.name !== 'get_quran_recitation' || canPlayQuran(context));
-    const functionDeclarations = tools.map((t) => ({
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters,
-    })) as unknown as FunctionDeclaration[];
+    const allowedTools = tools.filter(
+      (tool) => tool.name !== 'get_quran_recitation' || canPlayQuran(context),
+    );
+    const allowedNames = new Set(allowedTools.map((tool) => tool.name));
+    const functionDeclarations: FunctionDeclaration[] = allowedTools.map(
+      ({ name, description, parameters }) => ({
+        name,
+        description,
+        parameters: parameters as unknown as FunctionDeclaration['parameters'],
+      }),
+    );
 
-    const modelOptions: any = {
+    const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({
       model: this.chatModel,
       systemInstruction: systemPrompt,
-    };
+      ...(functionDeclarations.length > 0 && {
+        tools: [{ functionDeclarations }],
+        toolConfig: { functionCallingConfig: { mode: FunctionCallingMode.AUTO } },
+      }),
+    });
 
-    if (functionDeclarations.length > 0) {
-      modelOptions.tools = [{ functionDeclarations }];
-      modelOptions.toolConfig = { functionCallingConfig: { mode: FunctionCallingMode.AUTO } };
-    }
+    const firstUser = history.findIndex((message) => message.role === 'user');
+    if (firstUser < 0) throw new Error('Gemini history requires a user turn');
 
-    const model = new GoogleGenerativeAI(apiKey).getGenerativeModel(modelOptions);
-
-    const sdkHistory: Content[] = history.slice(0, -1).map((m) => ({
-      role: m.role,
-      parts: m.parts.map((p) => {
-        if (p.functionCall) return { functionCall: p.functionCall };
-        if (p.functionResponse)
-          return {
-            functionResponse: {
-              name: p.functionResponse.name,
-              response: p.functionResponse.response,
-            },
-          };
-        return { text: p.text ?? '' };
+    const contents: Content[] = history.slice(firstUser).map(({ role, parts }) => ({
+      role,
+      parts: parts.map((part): Part => {
+        if (part.functionCall) return { functionCall: part.functionCall };
+        if (part.functionResponse) return { functionResponse: part.functionResponse };
+        return { text: part.text ?? '' };
       }),
     }));
 
-    const chatSession = model.startChat({ history: sdkHistory });
-    const maxIterations = 10;
-    const lastUserMessage = history[history.length - 1];
-    const userText = lastUserMessage?.parts.find((p) => p.text)?.text ?? '';
+    const maxToolRounds = 10;
+    for (let round = 0; ; round++) {
+      const parts = await this.readAgentTurn(model, contents, streaming);
+      const calls = parts.flatMap((part) => part.functionCall ? [part.functionCall] : []);
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let pendingMessage: any = userText;
-
-    for (let i = 0; i < maxIterations; i++) {
-      const streamResult = await chatSession.sendMessageStream(pendingMessage);
-
-      let isFunctionCallTurn = false;
-      let turnTextBuffer = '';
-      const turnChunks: string[] = [];
-
-      for await (const chunk of streamResult.stream) {
-        const chunkParts = chunk.candidates?.[0]?.content?.parts ?? [];
-        if (
-          chunkParts.some(
-            (p) =>
-              ('functionCall' in p && p.functionCall) ||
-              (p as { thought?: boolean }).thought === true,
-          )
-        ) {
-          isFunctionCallTurn = true;
-          break;
-        }
-        const text = chunk.text();
+      if (calls.length === 0) {
+        const chunks = parts.flatMap((part) => part.thought || !part.text ? [] : [part.text]);
+        const rawText = chunks.join('');
+        const text = sanitizeModelOutput(rawText);
         if (text) {
-          turnTextBuffer += text;
-          turnChunks.push(text);
+          for (const chunk of text === rawText ? chunks : [text]) {
+            yield { type: 'chunk', text: chunk };
+          }
         }
+        return;
       }
 
-      if (!isFunctionCallTurn) {
-        if (!turnTextBuffer) {
-          try {
-            const response = await streamResult.response;
-            const text = response.text();
-            if (text) turnTextBuffer = text;
-          } catch {
-            // Ignore response fetch error if stream was empty
-          }
-        }
+      if (round === maxToolRounds) throw new Error('Max tool iterations reached');
 
-        let inThinkingHeader = true;
-        let accumulatedHeaderBuffer = '';
-
-        for (const rawChunk of turnChunks) {
-          if (!inThinkingHeader) {
-            yield { type: 'chunk', text: rawChunk };
-            continue;
-          }
-
-          accumulatedHeaderBuffer += rawChunk;
-          const cleaned = sanitizeModelOutput(accumulatedHeaderBuffer);
-          if (cleaned) {
-            yield { type: 'chunk', text: cleaned };
-            inThinkingHeader = false;
-          }
-        }
-
-        if (turnChunks.length === 0 && turnTextBuffer) {
-          const cleaned = sanitizeModelOutput(turnTextBuffer);
-          if (cleaned) {
-            yield { type: 'chunk', text: cleaned };
-          }
-        }
-
-        return; // Text turn fully processed and streamed
-      }
-
-      // Resolve full response to get complete function call args
-      const response = await streamResult.response;
-      const parts = response.candidates?.[0]?.content?.parts ?? [];
-      const functionCallParts = parts.filter((p) => 'functionCall' in p && p.functionCall);
-      if (functionCallParts.length === 0) return;
-
-      const responses = await Promise.all(
-        functionCallParts.map(async (part) => {
-          const { name, args } = part.functionCall!;
-          const allowed = tools.some((tool) => tool.name === name);
+      const results = await Promise.all(
+        calls.map(async ({ name, args, id }) => {
+          const allowed = allowedNames.has(name);
           this.logger.log(`Tool call: ${name}; allowed=${allowed}`);
-          const toolResult = allowed
-            ? await this.mcpService.executeTool(name, args as Record<string, string>, context)
+          const result = allowed
+            ? await this.mcpService.executeTool(name, (args ?? {}) as Record<string, string>, context)
             : { error: `Tool is not allowed for this turn: ${name}` };
-          const toolMedia = this.extractToolMedia(toolResult);
-          return { name, toolResult, toolMedia };
+          const part: Part = {
+            functionResponse: {
+              name,
+              ...(id ? { id } : {}),
+              response: { result: JSON.stringify(result) },
+            },
+          };
+          return { part, media: this.extractToolMedia(result) };
         }),
       );
 
-      for (const res of responses) {
-        if (res.toolMedia) {
-          yield { type: 'media', media: res.toolMedia };
-        }
+      // Keep each original model part, including signatures and empty text,
+      // immediately before the results for its function calls.
+      contents.push(
+        { role: 'model', parts },
+        { role: 'user', parts: results.map(({ part }) => part) },
+      );
+
+      for (const { media } of results) {
+        if (media) yield { type: 'media', media };
       }
-
-      pendingMessage = responses.map((res) => ({
-        functionResponse: {
-          name: res.name,
-          response: { result: JSON.stringify(res.toolResult) },
-        },
-      }));
     }
-
-    throw new Error('Max tool iterations reached');
   }
 
   private extractToolMedia(toolResult: unknown): unknown | null {
