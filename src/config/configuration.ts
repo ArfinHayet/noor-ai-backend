@@ -1,4 +1,7 @@
+import { loadKhutbahConfig } from '../khutbah/khutbah.config';
+
 export default () => ({
+  khutbah: loadKhutbahConfig(),
   database: {
     url: process.env.DATABASE_URL,
   },

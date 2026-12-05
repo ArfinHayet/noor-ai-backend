@@ -5,6 +5,8 @@ import { createHmac, timingSafeEqual } from 'crypto';
 
 interface TurnstileResponse {
   success: boolean;
+  action?: string;
+  hostname?: string;
   'error-codes'?: string[];
 }
 
@@ -24,14 +26,23 @@ export interface TurnstilePass {
   expiresAt: string;
 }
 
+interface StrictChallenge {
+  action: string;
+  hostname: string;
+  idempotencyKey: string;
+}
+
 @Injectable()
 export class TurnstileService {
   constructor(private readonly configService: ConfigService) {}
 
-  async verifyToken(token: string | undefined, ip: string): Promise<void> {
+  async verifyToken(token: string | undefined, ip: string, challenge?: StrictChallenge): Promise<void> {
     const secretKey = this.getSecretKey();
 
-    if (!secretKey) return;
+    if (!secretKey) {
+      if (challenge) throw new BadRequestException('captcha_unavailable');
+      return;
+    }
 
     if (!token) {
       throw new BadRequestException('Turnstile verification is required.');
@@ -43,14 +54,19 @@ export class TurnstileService {
     });
 
     if (ip) body.set('remoteip', ip);
+    if (challenge) body.set('idempotency_key', challenge.idempotencyKey);
 
     const response = await axios.post<TurnstileResponse>(
       'https://challenges.cloudflare.com/turnstile/v0/siteverify',
       body,
-      { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } },
+      { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: challenge ? 5_000 : undefined },
     );
 
-    if (!response.data.success) {
+    const { success, action, hostname } = response.data;
+    if (challenge && (!success || action !== challenge.action || hostname?.toLowerCase() !== challenge.hostname)) {
+      throw new BadRequestException('captcha_failed');
+    }
+    if (!success) {
       throw new BadRequestException('Turnstile verification failed.');
     }
   }

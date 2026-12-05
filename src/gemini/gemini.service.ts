@@ -8,11 +8,20 @@ import {
   FunctionDeclaration,
   FunctionCallingMode,
   GenerativeModel,
+  GenerationConfig,
   Part,
 } from '@google/generative-ai';
 import { McpService } from '../mcp/mcp.service';
 import { GeminiKeyService } from '../rag/services/gemini-key.service';
 import { canPlayQuran, parseQuranRequest, QuranRequest, ToolExecutionContext } from '../mcp/quran-request';
+
+import { KhutbahConfig } from '../khutbah/khutbah.config';
+import { GeminiKhutbahResponse, TargetLanguage } from '../khutbah/khutbah.types';
+import { describeKhutbahLanguage, getKhutbahLanguageDetector, matchesKhutbahTargetLanguage } from '../khutbah/khutbah-language';
+import {
+  classifyKhutbahProviderError, KHUTBAH_TRANSLATION_PROMPT_V1, KhutbahProviderError,
+  khutbahResponseSchema, parseKhutbahOutput, readKhutbahUsage,
+} from '../khutbah/khutbah-gemini';
 
 export interface GeminiMessage {
   role: 'user' | 'model';
@@ -162,6 +171,85 @@ export class GeminiService {
       return { id: null, apiKey: envKey };
     }
     throw new HttpException('No Gemini API keys available', HttpStatus.SERVICE_UNAVAILABLE);
+  }
+
+  async translateKhutbahAudio(input: {
+    audio: Buffer;
+    durationMs: number;
+    overlapDurationMs: number;
+    targetLanguage: TargetLanguage;
+    context: { previousArabic: string; unfinishedArabic: string };
+    config: KhutbahConfig;
+    attempt?: number;
+    cancellation?: AbortSignal;
+  }) {
+    const { config, audio, durationMs, overlapDurationMs, targetLanguage, context, attempt = 1, cancellation } = input;
+    if (cancellation?.aborted) throw new KhutbahProviderError('provider_interrupted');
+    const target = describeKhutbahLanguage(targetLanguage);
+    const detector = await getKhutbahLanguageDetector().catch(() => {
+      throw new KhutbahProviderError('provider_configuration');
+    });
+    let keyTimer: ReturnType<typeof setTimeout> | undefined;
+    const { apiKey } = await Promise.race([
+      this.nextKey().catch(() => { throw new KhutbahProviderError('provider_configuration'); }),
+      new Promise<never>((_resolve, reject) => {
+        keyTimer = setTimeout(() => reject(new KhutbahProviderError('provider_timeout')), 4_000);
+      }),
+    ]).finally(() => clearTimeout(keyTimer));
+    if (cancellation?.aborted) throw new KhutbahProviderError('provider_interrupted');
+    const timeout = AbortSignal.timeout(config.requestTimeoutMs);
+    const signal = cancellation ? AbortSignal.any([cancellation, timeout]) : timeout;
+    const generationConfig: GenerationConfig & { thinkingConfig: { thinkingLevel: KhutbahConfig['thinkingLevel'] } } = {
+      temperature: config.temperature,
+      candidateCount: 1,
+      maxOutputTokens: 4096,
+      responseMimeType: 'application/json',
+      responseSchema: khutbahResponseSchema,
+      thinkingConfig: { thinkingLevel: config.thinkingLevel },
+    };
+    const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({
+      model: config.model,
+      systemInstruction: [
+        KHUTBAH_TRANSLATION_PROMPT_V1,
+        `Write every translation field in ${target.name} (${target.code}), including quotations and revisions. Use natural names and terms in the target writing system. Keep short phrases together with adjacent speech when possible. Preserve the Arabic in the arabic and unfinishedArabic fields.`,
+        attempt > 1 ? `Before returning JSON, check each translation sentence. Rewrite any sentence that isn't in ${target.name} (${target.code}).` : '',
+      ].filter(Boolean).join('\n'),
+      generationConfig,
+    });
+    const { response } = await model.generateContent([{ text: JSON.stringify({
+      targetLanguage: target.name, targetLanguageCode: target.code, context, overlapDurationMs,
+      durationMs: Math.ceil(durationMs),
+    }) }, {
+      inlineData: { mimeType: 'audio/wav', data: audio.toString('base64') },
+    }], { signal }).catch((error: unknown) => {
+      if (cancellation?.aborted) throw new KhutbahProviderError('provider_interrupted');
+      throw classifyKhutbahProviderError(error, timeout);
+    });
+
+    const usage = readKhutbahUsage(response.usageMetadata);
+    const version = (response as typeof response & { modelVersion?: string }).modelVersion;
+    const finish = response.candidates?.[0]?.finishReason;
+    if (response.promptFeedback?.blockReason ||
+        ['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'].includes(finish ?? '')) {
+      throw new KhutbahProviderError('provider_blocked', usage, version);
+    }
+    if (finish === 'MAX_TOKENS') throw new KhutbahProviderError('provider_truncated', usage, version);
+    if (finish !== 'STOP') throw new KhutbahProviderError('provider_invalid_output', usage, version);
+
+    let result: GeminiKhutbahResponse;
+    try {
+      result = parseKhutbahOutput(response.text(), durationMs);
+    } catch {
+      throw new KhutbahProviderError('provider_invalid_output', usage, version);
+    }
+
+    for (const segment of result.segments) {
+      const matches = await matchesKhutbahTargetLanguage(segment.translation, target, detector).catch(() => {
+        throw new KhutbahProviderError('provider_configuration', usage, version);
+      });
+      if (!matches) throw new KhutbahProviderError('provider_language_mismatch', usage, version);
+    }
+    return { result, usage, version };
   }
 
   private isRateLimitError(err: unknown): boolean {

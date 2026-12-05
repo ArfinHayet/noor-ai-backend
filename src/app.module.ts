@@ -15,6 +15,7 @@ import { AuthModule } from './auth/auth.module';
 import { ChatModule } from './chat/chat.module';
 import { CommonModule } from './common/common.module';
 import { GeminiModule } from './gemini/gemini.module';
+import { KhutbahModule } from './khutbah/khutbah.module';
 import { McpModule } from './mcp/mcp.module';
 import { RagModule } from './rag/rag.module';
 
@@ -47,6 +48,7 @@ import { RagModule } from './rag/rag.module';
     AuthModule,
     ChatModule,
     GeminiModule,
+    KhutbahModule,
     McpModule,
     RagModule,
   ],

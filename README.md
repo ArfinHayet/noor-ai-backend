@@ -184,3 +184,114 @@ Exact passage requests use a canonical catalog of 114 surahs and curated aliases
 Passage requests bypass the semantic answer cache. Audio requires a validated passage and explicit playback authorization from the current turn. No database migration or frontend change is needed.
 
 Run offline regression checks with `npm run test:quran-routing` and compile with `npm run build`. Run `npm run test:quran-recitation` for live Gemini and database smoke checks through both chat paths. The live runner uses the local `GEMINI_API_KEY`, disables cache writes and key-status updates, and reads existing Quran data. To select cases, set `QURAN_SMOKE_FILTER` to a regular expression matching case names.
+
+## NoorAI Live — Khutbah Translator
+
+NoorAI Live transcribes spoken Arabic and translates it into Bengali, English,
+or Urdu. The NestJS module shares the existing Gemini SDK, key selection, and
+Postgres connection. Gemini 3.5 Flash-Lite translates each audio window. The
+backend verifies the selected language locally and retries unverified output
+before showing a gap. Verified Quran or Hadith reference enrichment can build on the stable
+IDs and timings of finalized subtitles in a separate processing step.
+
+Language identification uses the bundled fastText `lid.176.ftz` model by
+Joulin et al., licensed under CC BY-SA 3.0. [fastText model documentation](https://fasttext.cc/docs/en/language-identification.html)
+
+### Local setup and staging
+
+1. Use a local or approved staging Postgres database. For the full backend,
+   provision the existing pgvector extension and the RAG data needed for chat.
+   Set `DATABASE_URL` for that instance and keep the existing Gemini configuration.
+2. Run `npm run migration:run`. This creates the private `khutbah` schema, sessions,
+   IP quota records, chunk leases and replay records, and the cleanup function.
+   Keep this schema out of the Supabase Data API. Give the backend database role
+   access to the schema and tables if the migration role is different.
+3. Configure the existing Cloudflare Turnstile key pair and
+   `KHUTBAH_TURNSTILE_HOSTNAME` for the actual frontend hostname, including
+   `localhost` for local work. Generate `KHUTBAH_QUOTA_SECRET` with
+   `openssl rand -hex 32` and keep it on the server. Set `KHUTBAH_ENABLED=true`
+   and start with `npm run start:dev`.
+4. On staging, install or enable Supabase Cron before applying the migration if
+   available. If it was enabled later, schedule the already-migrated cleanup:
+
+   ```sql
+   SELECT cron.schedule('noorai-khutbah-purge', '*/5 * * * *', 'SELECT khutbah.purge()');
+   ```
+
+   Check the job's successful runs before enabling the feature. For a local
+   Postgres instance without pg_cron, run `SELECT khutbah.purge();` manually.
+5. Verify trusted client IP resolution on the Vercel ingress, an execution budget
+   above the configured Gemini timeout, allowed Turnstile hostnames, and the
+   data-use terms of the existing Google API project before enabling the frontend.
+
+Defaults are a 10-second window with two seconds of overlap, one request at a time
+per session, a 30-second provider timeout, and three retries. Capture is capped
+at 30 minutes per session with a five-minute drain. New sessions are shortened
+to the remaining allowance when it is below the session cap.
+
+There is also a 30-minute translation allowance per UTC day. The service
+checks separate allowances for the browser token and for the network. The
+browser saves a random token in `localStorage`, and the database stores only
+its keyed hash. Audio and gaps debit time in the session timeline while
+retries and overlapped samples do not debit the same time twice. The bearer
+capability and browser allowance persist across a network switch. The
+starting network and any current network used for uploads share enforcement
+of the session's allowance. See `.env.example` for other bounds and pricing.
+
+### HTTP interface
+
+All paths are under `/api/v1/khutbah`. Session calls use
+`Authorization: Bearer <base64url-encoded 32 random bytes>`. Responses follow
+the standard `data` envelope, set `Cache-Control: no-store`, and use stable safe
+error messages on failures. Transient lease collisions and rate limits can
+include `Retry-After`.
+
+| Method and path | Request | Returns |
+| --- | --- | --- |
+| `GET /config` | None | Capture limits, transcript-retention availability, and `targetLanguageCodes` |
+| `POST /sessions` | `sessionId` UUID v4, `refToken` (base64url-encoded 32 random bytes), `sourceLanguage: "ar"`, `targetLanguage: "bn"\|"en"\|"ur"`, `captchaToken`, optional `retainTranscript` | Session status, start and expiry, audio config |
+| `POST /sessions/:id/chunks` | Multipart `audio`, `sequence`, `startTimeMs`, `endTimeMs`, `overlapDurationMs`, optional `queueDelayMs` and `retryCount` | Subtitle additions and revisions, token counts when provided, inference duration |
+| `POST /sessions/:id/gaps` | `firstSequence`, `lastSequence`, `startTimeMs`, `endTimeMs`, and `reason` | A skipped range or the previously committed result for an upload whose response was lost |
+| `GET /sessions/:id` | Optional `?afterSequence=0` for opted-in replay | Status and usage, plus up to 25 replay records when requested and available |
+| `POST /sessions/:id/end` | `mode: "drain"\|"cancel"` | Terminal session status, usage, and any unresolved provisional subtitle ID |
+
+To add a translation language, register its locale in the frontend's shared
+`TARGET_LANGUAGES` and add its code to `KHUTBAH_TARGET_LANGUAGE_CODES` after
+verifying the detector against representative speech in that language.
+
+Upload a canonical 44-byte RIFF/WAVE header followed by little-endian mono PCM16
+at 16 kHz. The default maximum audio part is 320,044 bytes. Sequences start at
+one. Gap reasons are `silence`, `interrupted`, `queue_overflow`, and
+`upload_failed`. The browser displays missing audio and omits the silence marker.
+
+A retry with identical audio and metadata can replay the stored result during
+an active session. A concurrent, active claim cannot run Gemini a second time.
+When the backend detects a disconnected upload, it aborts its pending Gemini
+request and releases the claim so the same audio can be retried within the
+session's limits.
+A provider request that finishes after its claim is lost can still incur a
+charge. Estimated costs use provider metadata and the configured per-million
+rates. Treat usage with missing metadata as partial.
+
+Audio stays in memory on NoorAI's server. With transcript retention off, text in
+the database supports only live continuity and active-session replay, then is
+cleared at finalization or by the expiry job. Optional retention requires both
+`KHUTBAH_TRANSCRIPT_PERSISTENCE=true` and explicit browser opt-in. Retained text
+expires after 24 hours. Usage and session records expire after 30 days.
+
+### Verification
+
+```bash
+npm run test:khutbah
+KHUTBAH_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/khutbah_test npm run test:khutbah:integration
+npm run test:quran-routing
+npm run build
+```
+
+Create an empty local database named `khutbah_test` for the integration suite.
+The suite uses real Nest HTTP routes and Postgres transactions with mocked
+Turnstile and Gemini. It cleans up its schema. For browser QA, the same fixture
+can run with `npm run test:khutbah:integration -- --serve`. It listens on
+`127.0.0.1:3148`, permits a frontend on port 3147, and accepts the test token
+`fixture`. Stop it with Ctrl-C. Use authorized recordings when evaluating the
+actual Gemini project.

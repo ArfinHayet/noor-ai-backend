@@ -16,8 +16,12 @@ async function bootstrap(): Promise<void> {
   app.enableCors({ origin: '*' });
 
   const port = process.env.PORT ?? 3000;
-  await app.listen(port);
+  const bindHost = process.env.BIND_HOST;
+  if (bindHost) {
+    await app.listen(port, bindHost);
+  } else {
+    await app.listen(port);
+  }
   console.log(`🕌 Islamic Chatbot API running on port ${port}`);
 }
 bootstrap();
-    
