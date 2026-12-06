@@ -1,5 +1,6 @@
 const MAX_TRANSLATION_MINUTES = 30;
 export const MAX_SESSION_MS = MAX_TRANSLATION_MINUTES * 60_000;
+export const ADMIN_ARCHIVE_NOTICE_VERSION = 1;
 
 function flag(name: string, fallback = false): boolean {
   const value = process.env[name];
@@ -53,6 +54,7 @@ export function loadKhutbahConfig() {
     maxWavBytes: wavBytes,
     silenceDetection: flag('KHUTBAH_SILENCE_DETECTION', true),
     transcriptPersistence: flag('KHUTBAH_TRANSCRIPT_PERSISTENCE'),
+    adminArchiveEnabled: flag('KHUTBAH_ADMIN_ARCHIVE_ENABLED'),
     prices: {
       input: number('KHUTBAH_PRICE_INPUT_PER_MILLION', 0.30, 0, 10_000, false),
       cachedInput: number('KHUTBAH_PRICE_CACHED_INPUT_PER_MILLION', 0.03, 0, 10_000, false),

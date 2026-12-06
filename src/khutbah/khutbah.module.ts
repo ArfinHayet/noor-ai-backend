@@ -2,7 +2,10 @@ import { Module, type MiddlewareConsumer, type NestModule } from '@nestjs/common
 import { ConfigService } from '@nestjs/config';
 import { MulterModule } from '@nestjs/platform-express';
 import { Request, Response, NextFunction } from 'express';
+import { SupabaseAdminGuard } from '../common/guards/supabase-admin.guard';
 import { GeminiModule } from '../gemini/gemini.module';
+import { KhutbahAdminController, khutbahAdminNoStore } from './khutbah-admin.controller';
+import { KhutbahAdminService } from './khutbah-admin.service';
 import { KhutbahConfig } from './khutbah.config';
 import { KhutbahController, KhutbahEnabledGuard, KhutbahOwnerGuard } from './khutbah.controller';
 import { KhutbahService } from './khutbah.service';
@@ -20,8 +23,8 @@ import { KhutbahService } from './khutbah.service';
       }),
     }),
   ],
-  controllers: [KhutbahController],
-  providers: [KhutbahService, KhutbahEnabledGuard, KhutbahOwnerGuard],
+  controllers: [KhutbahController, KhutbahAdminController],
+  providers: [KhutbahService, KhutbahEnabledGuard, KhutbahOwnerGuard, KhutbahAdminService, SupabaseAdminGuard],
 })
 export class KhutbahModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
@@ -30,5 +33,6 @@ export class KhutbahModule implements NestModule {
       response.setHeader('Access-Control-Expose-Headers', 'Retry-After');
       next();
     }).forRoutes(KhutbahController);
+    consumer.apply(khutbahAdminNoStore).forRoutes(KhutbahAdminController);
   }
 }

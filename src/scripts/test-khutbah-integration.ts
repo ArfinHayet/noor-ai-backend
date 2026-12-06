@@ -6,12 +6,16 @@ import { BadRequestException, Module, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { MulterModule } from '@nestjs/platform-express';
+import type { Request, Response } from 'express';
 import { DataSource } from 'typeorm';
 import { ResponseInterceptor } from '../common/interceptors/response.interceptor';
 import { HttpExceptionFilter } from '../common/filters/http-exception.filter';
+import { SupabaseAdminGuard } from '../common/guards/supabase-admin.guard';
 import { TurnstileService } from '../common/services/turnstile.service';
 import { GeminiService } from '../gemini/gemini.service';
 import { ipQuotaKey, refQuotaKey } from '../khutbah/khutbah-access';
+import { KhutbahAdminController, khutbahAdminNoStore } from '../khutbah/khutbah-admin.controller';
+import { KhutbahAdminService } from '../khutbah/khutbah-admin.service';
 import { loadKhutbahConfig } from '../khutbah/khutbah.config';
 import { KhutbahController, KhutbahEnabledGuard, KhutbahOwnerGuard } from '../khutbah/khutbah.controller';
 import { KhutbahProviderError, readKhutbahUsage } from '../khutbah/khutbah-gemini';
@@ -20,6 +24,7 @@ import type { TargetLanguage } from '../khutbah/khutbah.types';
 import { CreateKhutbahTranslation1796428800000 } from '../migrations/1796428800000-CreateKhutbahTranslation';
 import { AllowKhutbahLanguageTags1796428800001 } from '../migrations/1796428800001-AllowKhutbahLanguageTags';
 import { AddKhutbahBrowserQuota1796428800002 } from '../migrations/1796428800002-AddKhutbahBrowserQuota';
+import { AddKhutbahAdminArchive1796428800003 } from '../migrations/1796428800003-AddKhutbahAdminArchive';
 
 const url = process.env.KHUTBAH_TEST_DATABASE_URL;
 if (!url) throw new Error('Set KHUTBAH_TEST_DATABASE_URL to an empty local database named khutbah_test.');
@@ -29,13 +34,15 @@ if (!['localhost', '127.0.0.1', '[::1]'].includes(address.hostname) || address.p
 }
 const db = new DataSource({
   type: 'postgres', url,
-  migrations: [CreateKhutbahTranslation1796428800000, AllowKhutbahLanguageTags1796428800001, AddKhutbahBrowserQuota1796428800002],
+  migrations: [CreateKhutbahTranslation1796428800000, AllowKhutbahLanguageTags1796428800001,
+    AddKhutbahBrowserQuota1796428800002, AddKhutbahAdminArchive1796428800003],
 });
 const browserFixture = process.argv.includes('--serve');
 const config = { ...loadKhutbahConfig(), enabled: true, quotaSecret: 'integration-test-secret-no-external-service',
-  turnstileHostname: 'localhost', transcriptPersistence: true, requestTimeoutMs: 500,
+  turnstileHostname: 'localhost', transcriptPersistence: true, adminArchiveEnabled: browserFixture, requestTimeoutMs: 500,
   ...(browserFixture ? { chunkDurationMs: 2000, overlapDurationMs: 500, silenceDetection: false } : {}),
 };
+const supabase = { url: '', anonKey: 'fixture-public-key', adminEmails: ['admin@example.test'] };
 let calls = 0;
 let providerMode = 'normal';
 let unblock: () => void;
@@ -43,10 +50,10 @@ let entered: () => void;
 
 @Module({
   imports: [MulterModule.register({ limits: { fileSize: config.maxWavBytes + 1, files: 1, fields: 6, fieldSize: 32, parts: 8 } })],
-  controllers: [KhutbahController],
+  controllers: [KhutbahController, KhutbahAdminController],
   providers: [
-    KhutbahService, KhutbahEnabledGuard, KhutbahOwnerGuard,
-    { provide: ConfigService, useValue: new ConfigService({ khutbah: config }) },
+    KhutbahService, KhutbahEnabledGuard, KhutbahOwnerGuard, KhutbahAdminService, SupabaseAdminGuard,
+    { provide: ConfigService, useValue: new ConfigService({ khutbah: config, supabase }) },
     { provide: DataSource, useValue: db },
     { provide: TurnstileService, useValue: { verifyToken: async (token: string, _ip: string, expected: { action: string }) => {
       assert.equal(expected.action, 'khutbah_start');
@@ -142,9 +149,17 @@ async function main() {
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
     app.useGlobalFilters(new HttpExceptionFilter());
     app.useGlobalInterceptors(new ResponseInterceptor());
+    app.use('/api/v1/admin/khutbah', khutbahAdminNoStore);
+    app.getHttpAdapter().getInstance().get('/auth/v1/user', (req: Request, res: Response) => {
+      assert.equal(req.headers.apikey, supabase.anonKey);
+      if (req.headers.authorization === 'Bearer fixture-admin') return res.json({ email: 'admin@example.test' });
+      if (req.headers.authorization === 'Bearer fixture-member') return res.json({ email: 'member@example.test' });
+      return res.status(401).end();
+    });
+    if (browserFixture) app.enableCors({ origin: 'http://127.0.0.1:3147', exposedHeaders: ['Retry-After'] });
+    await app.listen(browserFixture ? 3148 : 0, '127.0.0.1');
+    supabase.url = await app.getUrl();
     if (browserFixture) {
-      app.enableCors({ origin: 'http://127.0.0.1:3147', exposedHeaders: ['Retry-After'] });
-      await app.listen(3148, '127.0.0.1');
       console.log('Khutbah browser fixture ready at http://127.0.0.1:3148');
       await new Promise<void>(resolve => {
         process.once('SIGINT', resolve);
@@ -152,7 +167,6 @@ async function main() {
       });
       return;
     }
-    await app.listen(0, '127.0.0.1');
     // Exercise the production trusted-ingress IP path with a fresh, private test server.
     process.env.VERCEL = '1';
     const base = await app.getUrl() + '/api/v1/khutbah';
@@ -171,6 +185,7 @@ async function main() {
     assert.equal((await request('/sessions', unsupported.token, unsupported.body)).status, 400);
     const publicConfig = await fetch(base + '/config');
     const configBody = (await publicConfig.json()).data;
+    assert.equal(configBody.adminArchiveNoticeVersion, null);
     assert.deepEqual(configBody.targetLanguageCodes, ['bn', 'en', 'ur']);
     assert.equal(configBody.maxSessionMinutes, 30);
     assert.equal(config.dailyMinuteLimit, 30);
@@ -382,9 +397,111 @@ async function main() {
     const reset = await startOn('198.51.100.14', ref).response;
     assert.equal(reset.status, 201);
     assert.equal(duration((await reset.json()).data), dailyMs);
+
+    const adminBase = supabase.url + '/api/v1/admin/khutbah/sessions';
+    const search = (filters: object, adminToken: string | null = 'fixture-admin') => fetch(adminBase + '/search', {
+      method: 'POST', body: JSON.stringify(filters), headers: {
+        'Content-Type': 'application/json', ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      },
+    });
+    const transcript = (id: string, afterSequence = 0, adminToken = 'fixture-admin') => fetch(
+      `${adminBase}/${id}/transcript?afterSequence=${afterSequence}`, { headers: { Authorization: `Bearer ${adminToken}` } },
+    );
+    const [anonymous, nonAdmin, ownerToken] = await Promise.all([search({}, null), search({}, 'fixture-member'), search({}, token)]);
+    assert.deepEqual([anonymous.status, nonAdmin.status, ownerToken.status], [401, 403, 401]);
+    assert.equal(anonymous.headers.get('cache-control'), 'private, no-store');
+    assert.equal((await transcript(body.sessionId)).status, 404);
+    assert.equal((await transcript(body.sessionId, 0, 'fixture-member')).status, 403);
+
+    const oldClient = createFixture();
+    config.adminArchiveEnabled = true;
+    assert.equal((await (await fetch(base + '/config')).json()).data.adminArchiveNoticeVersion, 1);
+    const outdated = await request('/sessions', oldClient.token, oldClient.body);
+    assert.equal(outdated.status, 409);
+    assert.equal((await outdated.json()).error, 'archive_notice_required');
+
+    const archiveFixture = createFixture(false, 'fixture', 'bn');
+    const archiveId = archiveFixture.body.sessionId;
+    const archivePath = '/sessions/' + archiveId;
+    const archiveIp = '2001:db8::83';
+    assert.equal((await request('/sessions', archiveFixture.token,
+      { ...archiveFixture.body, adminArchiveNoticeVersion: 1 }, undefined, archiveIp)).status, 201);
+    assert.deepEqual((await (await transcript(archiveId)).json()).data.transcript, []);
+    assert.equal((await request(archivePath + '/chunks', archiveFixture.token, form(1, 0), undefined, archiveIp)).status, 200);
+
+    const activeResult = await search({ ipAddress: '2001:db8:0:0:0:0:0:83', status: 'active' });
+    assert.equal(activeResult.headers.get('cache-control'), 'private, no-store');
+    const [active] = (await activeResult.json()).data.items;
+    assert.equal(active.ipAddress, archiveIp);
+    assert.equal(active.recordedDurationMs, 1_000);
+    assert.match(active.khutbaRefId, /^khb_[a-f0-9]{64}$/);
+    assert.ok(!('refToken' in active) && !('ip_key' in active) && !('owner_hash' in active));
+    assert.equal((await search({ ipAddress: 'not-an-ip' })).status, 400);
+    assert.equal((await search({ cursor: 'bad' })).status, 400);
+
+    const sameRef = createFixture(false, 'fixture', 'bn', archiveFixture.body.refToken);
+    const ipv4 = '192.0.2.33';
+    assert.equal((await request('/sessions', sameRef.token, { ...sameRef.body, adminArchiveNoticeVersion: 1 },
+      undefined, '::ffff:' + ipv4)).status, 201);
+    const sameBrowser: Awaited<ReturnType<KhutbahAdminService['search']>>['items'] =
+      (await (await search({ khutbaRefId: active.khutbaRefId })).json()).data.items;
+    assert.equal(sameBrowser.length, 2);
+    assert.equal(sameBrowser.find(item => item.sessionId === sameRef.body.sessionId)?.ipAddress, ipv4);
+    assert.equal((await (await search({ sessionId: archiveId, ipAddress: ipv4 })).json()).data.items.length, 0);
+
+    assert.equal((await request(archivePath + '/end', archiveFixture.token, { mode: 'drain' }, undefined, archiveIp)).status, 200);
+    assert.equal((await request(archivePath + '?afterSequence=0', archiveFixture.token, undefined, undefined, archiveIp)).status, 404);
+    const saved = await transcript(archiveId);
+    assert.equal(saved.headers.get('cache-control'), 'private, no-store');
+    const savedData = (await saved.json()).data;
+    assert.equal(savedData.session.status, 'completed');
+    assert.equal(Date.parse(savedData.session.transcriptExpiresAt) - Date.parse(savedData.session.endedAt), 86_400_000);
+    assert.equal(savedData.transcript[0].segments[0].translation, 'নিশ্চয়ই আল্লাহ ধৈর্যশীলদের সঙ্গে আছেন।');
+    assert.equal(savedData.transcript[0].usage, undefined);
+
+    await db.query(`INSERT INTO khutbah.chunks (session_id, sequence, state, fingerprint, result)
+      SELECT session_id, n, state, fingerprint, jsonb_set(result, '{sequence}', to_jsonb(n)) FROM khutbah.chunks
+      CROSS JOIN generate_series(2, 26) n WHERE session_id=$1 AND sequence=1`, [archiveId]);
+    const firstPage = (await (await transcript(archiveId)).json()).data;
+    assert.equal(firstPage.transcript.length, 25);
+    assert.equal(firstPage.afterSequence, 25);
+    const finalPage: Awaited<ReturnType<KhutbahAdminService['transcript']>> =
+      (await (await transcript(archiveId, firstPage.afterSequence)).json()).data;
+    assert.deepEqual(finalPage.transcript.map(part => part.sequence), [26]);
+    assert.equal(finalPage.afterSequence, null);
+
+    const seeded = Array.from({ length: 26 }, () => randomUUID());
+    await db.query(`INSERT INTO khutbah.sessions (id, owner_hash, ip_key, target_language, client_ip, created_at, capture_until, expires_at)
+      SELECT id, $2, 'fixture', 'en', '192.0.2.79', statement_timestamp(), statement_timestamp(), statement_timestamp()
+      FROM unnest($1::uuid[]) ids(id)`, [seeded, Buffer.alloc(32)]);
+    const pageA = (await (await search({ ipAddress: '192.0.2.79', status: 'expired' })).json()).data;
+    const pageB = (await (await search({ ipAddress: '192.0.2.79', status: 'expired', cursor: pageA.nextCursor })).json()).data;
+    assert.equal(pageA.items.length, 25);
+    assert.equal(pageB.items.length, 1);
+    assert.deepEqual([...pageA.items, ...pageB.items].map(item => item.sessionId), seeded.sort().reverse());
+
+    await db.query('SELECT khutbah.purge()');
+    assert.equal((await transcript(archiveId)).status, 200);
+    await db.query("UPDATE khutbah.sessions SET admin_archive_until=clock_timestamp()-interval '1 second' WHERE id=$1", [archiveId]);
+    assert.equal((await transcript(archiveId)).status, 404);
+    const expiredArchive = (await (await search({ sessionId: archiveId })).json()).data.items[0];
+    assert.equal(expiredArchive.transcriptStatus, 'expired');
+    const [beforePurge] = await db.query('SELECT result IS NOT NULL AS has_text FROM khutbah.chunks WHERE session_id=$1 AND sequence=1', [archiveId]);
+    assert.equal(beforePurge.has_text, true);
+    await db.query('SELECT khutbah.purge()');
+    const [afterPurge] = await db.query('SELECT result IS NOT NULL AS has_text FROM khutbah.chunks WHERE session_id=$1 AND sequence=1', [archiveId]);
+    assert.equal(afterPurge.has_text, false);
+    assert.equal((await request(session + '?afterSequence=0', token)).status, 200);
+
+    await db.query("UPDATE khutbah.sessions SET created_at=clock_timestamp()-interval '31 days' WHERE id=$1", [archiveId]);
+    assert.equal((await (await search({ sessionId: archiveId })).json()).data.items.length, 0);
+    await db.query('SELECT khutbah.purge()');
+    assert.deepEqual(await db.query('SELECT client_ip FROM khutbah.sessions WHERE id=$1', [archiveId]), []);
+    console.log('PASS Admin authorization, exact search, stable pagination, archival notice, private transcript access, and retention cleanup.');
     console.log('PASS Nest HTTP + PostgreSQL. Language retries, upload abort and replay, 30-minute cap, cross-network and rotating-token quotas, concurrency, and UTC reset.');
   } finally {
     await app.close();
+    await db.undoLastMigration();
     await db.undoLastMigration();
     await db.undoLastMigration();
     await db.undoLastMigration();
