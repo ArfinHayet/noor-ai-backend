@@ -1,6 +1,6 @@
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min } from 'class-validator';
-import { MAX_SEQUENCE, MAX_SESSION_MS } from './khutbah.config';
+import { ADMIN_ARCHIVE_NOTICE_VERSION, MAX_SEQUENCE, MAX_SESSION_MS } from './khutbah.config';
 import { Gap, KHUTBAH_TARGET_LANGUAGE_CODES, TargetLanguage } from './khutbah.types';
 
 const parseInteger = ({ value }: { value: unknown }): unknown =>
@@ -13,6 +13,7 @@ export class CreateSessionDto {
   @IsString() @Matches(/^[A-Za-z0-9_-]{43}$/) refToken: string;
   @IsString() @Length(1, 2048) captchaToken: string;
   @IsOptional() @IsBoolean() retainTranscript?: boolean;
+  @IsOptional() @IsIn([ADMIN_ARCHIVE_NOTICE_VERSION]) adminArchiveNoticeVersion?: typeof ADMIN_ARCHIVE_NOTICE_VERSION;
 }
 
 export class ChunkDto {

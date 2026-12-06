@@ -27,22 +27,27 @@ export function clientIp(request: Request): string {
   return value.trim();
 }
 
+function ipv6Groups(address: string) {
+  const [left, right] = address.split('::');
+  const before = left ? left.split(':') : [];
+  const after = right ? right.split(':') : [];
+  return right === undefined ? before : [...before, ...Array(8 - before.length - after.length).fill('0'), ...after];
+}
+
+export function canonicalIp(ip: string): string {
+  const address = ip.toLowerCase().split('%', 1)[0];
+  if (isIP(address) !== 6) return address;
+  const normalized = new URL(`http://[${address}]`).hostname.slice(1, -1);
+  const groups = ipv6Groups(normalized);
+  if (!groups.slice(0, 5).every(group => parseInt(group, 16) === 0) || groups[5] !== 'ffff') return normalized;
+  const high = parseInt(groups[6], 16);
+  const low = parseInt(groups[7], 16);
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+}
+
 export function ipQuotaKey(ip: string, secret: string): string {
-  let network = ip.toLowerCase();
-  if (isIP(network) === 6) {
-    const normalized = new URL(`http://[${network}]`).hostname.slice(1, -1);
-    const [left, right] = normalized.split('::');
-    const before = left ? left.split(':') : [];
-    const after = right ? right.split(':') : [];
-    const groups = right === undefined ? before : [...before, ...Array(8 - before.length - after.length).fill('0'), ...after];
-    if (groups.slice(0, 5).every(group => parseInt(group, 16) === 0) && groups[5] === 'ffff') {
-      const high = parseInt(groups[6], 16);
-      const low = parseInt(groups[7], 16);
-      network = [high >> 8, high & 255, low >> 8, low & 255].join('.');
-    } else {
-      network = groups.slice(0, 4).map(group => parseInt(group, 16).toString(16)).join(':') + '::/64';
-    }
-  }
+  const address = canonicalIp(ip);
+  const network = isIP(address) === 6 ? ipv6Groups(address).slice(0, 4).join(':') + '::/64' : address;
   return createHmac('sha256', secret).update(network).digest('hex');
 }
 

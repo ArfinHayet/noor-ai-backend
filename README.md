@@ -259,6 +259,23 @@ To add a translation language, register its locale in the frontend's shared
 `TARGET_LANGUAGES` and add its code to `KHUTBAH_TARGET_LANGUAGE_CODES` after
 verifying the detector against representative speech in that language.
 
+### Khutba admin history
+
+The existing Supabase admin allowlist protects both `POST /api/v1/admin/khutbah/sessions/search`
+and `GET /api/v1/admin/khutbah/sessions/:sessionId/transcript?afterSequence=0`.
+Search accepts `ipAddress`, `khutbaRefId`, `sessionId`, `status`, and an optional
+cursor in its JSON body. The admin list covers the last 30 days and labels
+pre-archive sessions whose IP or transcript is unavailable.
+
+Apply the archive migration with `npm run migration:run`, then deploy both apps
+before enabling `KHUTBAH_ADMIN_ARCHIVE_ENABLED=true`. Verify the public page
+shows the localized archive notice. When enabled, `/config` advertises
+`adminArchiveNoticeVersion: 1`, and starting a session requires that version in
+the request. Admin archives keep text for 24 hours after the session ends or
+expires. The existing purge job clears expired text and removes session metadata,
+including starting IP addresses, after 30 days. The listener's personal replay
+option still requires separate opt-in.
+
 Upload a canonical 44-byte RIFF/WAVE header followed by little-endian mono PCM16
 at 16 kHz. The default maximum audio part is 320,044 bytes. Sequences start at
 one. Gap reasons are `silence`, `interrupted`, `queue_overflow`, and

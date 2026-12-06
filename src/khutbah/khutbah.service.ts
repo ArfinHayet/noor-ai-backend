@@ -4,9 +4,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 import { GeminiService } from '../gemini/gemini.service';
 import { TurnstileService } from '../common/services/turnstile.service';
-import { KhutbahHttpError, ipQuotaKey, ownsSession, refQuotaKey } from './khutbah-access';
+import { canonicalIp, KhutbahHttpError, ipQuotaKey, ownsSession, refQuotaKey } from './khutbah-access';
 import { wavDurationMs } from './khutbah-audio';
-import { DRAIN_MS, KhutbahConfig, MAX_SEQUENCE, SAMPLE_RATE, TRANSCRIPT_RETENTION_MS } from './khutbah.config';
+import { ADMIN_ARCHIVE_NOTICE_VERSION, DRAIN_MS, KhutbahConfig, MAX_SEQUENCE, SAMPLE_RATE, TRANSCRIPT_RETENTION_MS } from './khutbah.config';
 import { closeProvisional, geminiContext, reconcileContinuity } from './khutbah-continuity';
 import { ChunkDto, CreateSessionDto, GapDto } from './khutbah.dto';
 import { estimateKhutbahCost, KhutbahProviderError } from './khutbah-gemini';
@@ -25,6 +25,7 @@ interface Session {
   expires_at: Date;
   ended_at: Date | null;
   retained_until: Date | null;
+  admin_archive_until: Date | null;
   retain_transcript: boolean;
   next_sequence: number;
   last_end_ms: number;
@@ -142,6 +143,7 @@ export class KhutbahService {
       chunkDurationMs, overlapDurationMs, maxSessionMinutes, maxQueueDurationMs, maxRetries,
       maxWavBytes, requestTimeoutMs, silenceDetection, transcriptPersistence,
       targetLanguageCodes: KHUTBAH_TARGET_LANGUAGE_CODES,
+      adminArchiveNoticeVersion: this.config.adminArchiveEnabled ? ADMIN_ARCHIVE_NOTICE_VERSION : null,
     };
   }
 
@@ -190,6 +192,8 @@ export class KhutbahService {
     const refKey = refQuotaKey(dto.refToken, this.config.quotaSecret);
     const [existing]: Session[] = await this.db.query('SELECT * FROM khutbah.sessions WHERE id=$1', [dto.sessionId]);
     if (existing) return this.matchesCreation(existing, dto, hash, refKey);
+    const archive = this.config.adminArchiveEnabled;
+    if (archive && dto.adminArchiveNoticeVersion !== ADMIN_ARCHIVE_NOTICE_VERSION) return fail('archive_notice_required', 409);
     if (dto.retainTranscript && !this.config.transcriptPersistence) return fail('transcript_retention_disabled', 400);
     try {
       await this.turnstile.verifyToken(dto.captchaToken, ip, {
@@ -223,11 +227,13 @@ export class KhutbahService {
       if (Number(active.count) >= this.config.maxActivePerIp) return fail('too_many_sessions', 429, 30);
 
       const captureUntil = new Date(now + captureMs);
+      const expiresAt = new Date(captureUntil.getTime() + DRAIN_MS);
       const [session]: Session[] = await tx.query(`
-        INSERT INTO khutbah.sessions (id, owner_hash, ip_key, ref_key, target_language, created_at, capture_until, expires_at, retain_transcript)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *
-      `, [dto.sessionId, hash, ipKey, refKey, dto.targetLanguage, new Date(now), captureUntil,
-        new Date(captureUntil.getTime() + DRAIN_MS), !!dto.retainTranscript]);
+        INSERT INTO khutbah.sessions (id, owner_hash, ip_key, ref_key, target_language, created_at, capture_until, expires_at,
+          retain_transcript, client_ip, admin_archive_until)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::inet,$11) RETURNING *
+      `, [dto.sessionId, hash, ipKey, refKey, dto.targetLanguage, new Date(now), captureUntil, expiresAt, !!dto.retainTranscript,
+        archive ? canonicalIp(ip) : null, archive ? new Date(expiresAt.getTime() + TRANSCRIPT_RETENTION_MS) : null]);
       await tx.query('UPDATE khutbah.ip_quota SET starts=starts+1 WHERE ip_key=ANY($1::text[]) AND day=$2', [keys, day]);
       return this.matchesCreation(session, dto, hash, refKey);
     });
@@ -459,15 +465,17 @@ export class KhutbahService {
       const pending = await this.chunk(tx, sessionId, session.next_sequence);
       const retry = this.activeLease(pending);
       if (retry && mode === 'drain' && !expired) return fail('chunk_in_progress', 409, retry);
+      const archiveUntil = session.admin_archive_until
+        ? new Date((expired ? session.expires_at.getTime() : now) + TRANSCRIPT_RETENTION_MS) : null;
       await tx.query(`
         UPDATE khutbah.sessions SET state=$2, ended_at=$3, retained_until=$4, context=NULL,
-          unresolved_id=$5, usage_partial=usage_partial OR $6 WHERE id=$1
+          unresolved_id=$5, usage_partial=usage_partial OR $6, admin_archive_until=$7 WHERE id=$1
       `, [sessionId, expired ? 'expired' : mode === 'cancel' ? 'cancelled' : 'completed', new Date(now),
         session.retain_transcript ? new Date(now + TRANSCRIPT_RETENTION_MS) : null,
-        session.context?.provisional?.id ?? null, pending?.state === 'processing']);
-      await tx.query(`
-        UPDATE khutbah.chunks SET result=NULL WHERE session_id=$1 AND NOT $2::boolean AND result IS NOT NULL
-      `, [sessionId, session.retain_transcript]);
+        session.context?.provisional?.id ?? null, pending?.state === 'processing', archiveUntil]);
+      if (!session.retain_transcript && (!archiveUntil || archiveUntil.getTime() <= now)) {
+        await tx.query('UPDATE khutbah.chunks SET result=NULL WHERE session_id=$1 AND result IS NOT NULL', [sessionId]);
+      }
       return this.sessionView(await this.owner(sessionId, hash, tx));
     });
   }
